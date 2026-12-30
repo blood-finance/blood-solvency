@@ -1,0 +1,23 @@
+Package {
+    name: "blood_solvency_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: ["solvency_run_scenario", "solvency_verify_wire"]
+    }
+    deps: [
+        Dep {
+            name: "blood_solvency"
+            source: .Path { path: ".." }
+            caps: []
+        }
+        Dep {
+            name: "blood_u256"
+            source: .Git {
+                url: "https://github.com/jackrdye/blood-u256"
+                tag: "v0.1.0"
+            }
+            caps: []
+        }
+    ]
+}

@@ -1,0 +1,20 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "blood_ledger"
+      url: "https://github.com/blood-finance/blood-ledger"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "b69a0b3bc6a784b0db0387399dabb4a5228462ac"
+      hash: "blake3:7eaa46b96562fd0b5ee15909686373d2a5f5d24403cdcc0de3fdca2cfb79b172"
+    }
+    LockedDep {
+      name: "blood_u256"
+      url: "https://github.com/jackrdye/blood-u256"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "93392f26eab7e32102560a493c4627db724191f7"
+      hash: "blake3:b84fa9f097002f102574657b6746c106b209f681be3a48ded1d632361eeaf448"
+    }
+  ]
+}

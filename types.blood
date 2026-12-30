@@ -1,0 +1,238 @@
+namespace blood_solvency
+
+/// Maximum number of liability leaves supported in a single Maxwell Merkle Sum Tree (`2^16`).
+pub const MAX_LEAVES: u64 = 65_536
+
+/// Maximum depth (`ceil(log2(MAX_LEAVES))`) of any valid inclusion proof.
+pub const MAX_TREE_DEPTH: u64 = 16
+
+/// Domain separator for leaf node commitments (`keccak256(0x00 || asset_id || account_hash || salt || balance)`).
+pub const DOMAIN_LEAF: u8 = 0x00u8
+
+/// Domain separator for internal sum-tree nodes (`keccak256(0x01 || asset_id || left_hash || left_sum || right_hash || right_sum)`).
+pub const DOMAIN_INTERNAL: u8 = 0x01u8
+
+/// Domain separator for account identifier commitments (`keccak256(0x02 || asset_id || account_id_bytes)`).
+pub const DOMAIN_ACCOUNT: u8 = 0x02u8
+
+/// Domain separator for canonical solvency certificate digests (`keccak256(0x03 || ...)`).
+pub const DOMAIN_CERT: u8 = 0x03u8
+
+/// Domain separator for zero-sum odd-level padding nodes (`keccak256(0x04 || asset_id || level)`).
+pub const DOMAIN_EMPTY_PAD: u8 = 0x04u8
+
+/// Domain separator for deterministic split-account salt derivation (`keccak256(0x05 || asset_id || master_salt || part_index)`).
+pub const DOMAIN_SPLIT_SALT: u8 = 0x05u8
+
+/// Domain separator for deterministic ledger-account salt derivation
+/// (`keccak256(0x06 || asset_id_be4 || ledger_id_be4 || salt_seed || account_id_be16)`).
+pub const DOMAIN_LEDGER_SALT: u8 = 0x06u8
+
+/// Domain separator for ledger account identifier commitments
+/// (`keccak256(0x07 || asset_id_be4 || account_id_be16)`).
+pub const DOMAIN_LEDGER_ACCOUNT: u8 = 0x07u8
+
+/// Fixed 32-byte cryptographic digest (`Keccak-256`) with constant-time equality and hex codecs.
+@derive(Copy, Eq, Hash)
+pub struct Hash32 {
+    pub bytes: [u8; 32]
+}
+
+/// All-zero 32-byte hash constant.
+pub const HASH32_ZERO: Hash32 = Hash32 { bytes: [0u8; 32] }
+
+pub fn Hash32.zero() -> Hash32 {
+    HASH32_ZERO
+}
+
+pub fn Hash32.from_bytes(bytes: [u8; 32]) -> Hash32 {
+    Hash32 { bytes }
+}
+
+pub fn Hash32.from_slice(data: [u8]) -> Hash32 fails { Error } {
+    if data.len() != 32 {
+        fail Error.InvalidWireFormat
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = data[i]
+    }
+    Hash32 { bytes: out }
+}
+
+/// Constant-time 32-byte equality check using XOR/OR reduction and `.black_box()`.
+pub fn Hash32.ct_eq(a: Hash32, b: Hash32) -> bool {
+    let acc: u8 = 0u8
+    for i in 0..32 {
+        acc |= a.bytes[i] ^ b.bytes[i]
+    }
+    acc.black_box() == 0u8
+}
+
+priv fn nibble_to_hex(n: u8) -> u8 {
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        87u8 + n
+    }
+}
+
+priv fn hex_to_nibble(c: u8) -> u8 fails { Error } {
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c - 87u8
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return c - 55u8
+    }
+    fail Error.InvalidWireFormat
+}
+
+/// Encodes a `Hash32` as 64 lowercase hexadecimal characters (without `0x` prefix).
+pub fn Hash32.to_hex(h: Hash32) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b: u8 = h.bytes[i]
+        buf.push_byte(nibble_to_hex((b >> 4u8) & 0x0Fu8))
+        buf.push_byte(nibble_to_hex(b & 0x0Fu8))
+    }
+    buf.to_str() ?? ""
+}
+
+/// Encodes a `Hash32` as `0x`-prefixed 64 lowercase hexadecimal characters.
+pub fn Hash32.to_hex_prefixed(h: Hash32) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66)
+    buf.push_byte('0')
+    buf.push_byte('x')
+    for i in 0..32 {
+        let b: u8 = h.bytes[i]
+        buf.push_byte(nibble_to_hex((b >> 4u8) & 0x0Fu8))
+        buf.push_byte(nibble_to_hex(b & 0x0Fu8))
+    }
+    buf.to_str() ?? ""
+}
+
+/// Decodes a 64-character hexadecimal string (with optional `0x` / `0X` prefix) into `Hash32`.
+pub fn Hash32.from_hex(s: str) -> Hash32 fails { Error } {
+    let raw: [u8] = s
+    let start: u64 = if raw.len() == 66 && raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X') {
+        2
+    } else {
+        0
+    }
+    if raw.len() - start != 64 {
+        fail Error.InvalidWireFormat
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        let hi: u8 = hex_to_nibble(raw[start + (i * 2)])?
+        let lo: u8 = hex_to_nibble(raw[start + (i * 2) + 1])?
+        out[i] = (hi << 4u8) | lo
+    }
+    Hash32 { bytes: out }
+}
+
+impl std.Show for Hash32 {
+    pub fn show(h: Hash32, mut out: str) {
+        out.push(h.to_hex())
+    }
+}
+
+/// Typed, recoverable Proof-of-Solvency domain and wire errors.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    EmptyTree
+    TooManyLeaves
+    BalanceOverflow
+    InvalidProofDepth
+    ProofHashMismatch
+    ProofSumMismatch
+    RootSumMismatch
+    ReserveShortfall
+    InvalidAssetId
+    InvalidCommitment
+    InvalidWireFormat
+    DuplicateLeafIndex
+    PendingBalancesPresent
+}
+
+/// Privacy-preserving liability leaf storing a hashed account commitment, blinding salt,
+/// and exact 256-bit unsigned liability balance (never stores raw account PII).
+@derive(Eq)
+pub struct LiabilityLeaf {
+    pub account_hash: Hash32
+    pub salt: Hash32
+    pub balance: blood_u256.U256
+}
+
+pub fn LiabilityLeaf.new(
+    account_hash: Hash32,
+    salt: Hash32,
+    balance: blood_u256.U256,
+) -> LiabilityLeaf {
+    LiabilityLeaf {
+        account_hash,
+        salt,
+        balance,
+    }
+}
+
+/// Constructs a `LiabilityLeaf` by hashing `account_id` under `DOMAIN_ACCOUNT` bound to `asset_id`
+/// so raw account identifiers never appear inside leaves or exported inclusion proofs.
+pub fn LiabilityLeaf.from_account(
+    asset_id: u32,
+    account_id: str,
+    salt: Hash32,
+    balance: blood_u256.U256,
+) -> LiabilityLeaf {
+    LiabilityLeaf {
+        account_hash: hash_account_id(asset_id, account_id),
+        salt,
+        balance,
+    }
+}
+
+/// Single sibling step along a Maxwell Merkle Sum Tree inclusion path.
+@derive(Eq)
+pub struct ProofStep {
+    pub sibling_hash: Hash32
+    pub sibling_sum: blood_u256.U256
+    pub is_left_sibling: bool
+}
+
+/// Self-contained depositor inclusion proof against a published Maxwell Merkle Sum Tree root.
+@derive(Eq)
+pub struct InclusionProof {
+    pub asset_id: u32
+    pub leaf_index: u64
+    pub leaf_count: u64
+    pub account_hash: Hash32
+    pub salt: Hash32
+    pub balance: blood_u256.U256
+    pub steps: Vec<ProofStep>
+    pub claimed_root_hash: Hash32
+    pub claimed_total_liabilities: blood_u256.U256
+}
+
+/// Signed-ready deterministic solvency attestation binding a liability tree root to attested reserves.
+@derive(Eq)
+pub struct SolvencyCertificate {
+    pub snapshot_id: u64
+    pub asset_id: u32
+    pub leaf_count: u64
+    pub root_hash: Hash32
+    pub total_liabilities: blood_u256.U256
+    pub total_reserves: blood_u256.U256
+    pub surplus: blood_u256.U256
+    pub reserve_ratio_bps: u64
+    pub cert_digest: Hash32
+}
+
+/// Internal tree node storing `(keccak256_hash, exact_u256_subtree_sum)`.
+@derive(Copy, Eq)
+pub struct TreeNode {
+    pub hash: Hash32
+    pub sum: blood_u256.U256
+}

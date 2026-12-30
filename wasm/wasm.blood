@@ -1,0 +1,394 @@
+namespace blood_solvency_wasm
+
+pub const STATUS_SOLVENT_VERIFIED: u32 = 0u32
+pub const STATUS_PROOF_HASH_MISMATCH: u32 = 1u32
+pub const STATUS_PROOF_SUM_MISMATCH: u32 = 2u32
+pub const STATUS_RESERVE_SHORTFALL: u32 = 3u32
+pub const STATUS_OVERFLOW: u32 = 4u32
+pub const STATUS_INVALID_INPUT: u32 = 5u32
+
+pub const TAMPER_HONEST: u32 = 0u32
+pub const TAMPER_SHAVE_1_UNIT: u32 = 1u32
+pub const TAMPER_SWAP_SIBLING: u32 = 2u32
+pub const TAMPER_DROP_RESERVE: u32 = 3u32
+pub const TAMPER_OVERFLOW: u32 = 4u32
+
+priv fn make_det_salt(idx: u64) -> blood_solvency.Hash32 {
+    let raw: [u8; 16] = [
+        0x53u8, 0x4Fu8, 0x4Cu8, 0x56u8, 0x57u8, 0x41u8, 0x53u8, 0x4Du8,
+        ((idx >> 56) & 0xFFu64).to_u8(),
+        ((idx >> 48) & 0xFFu64).to_u8(),
+        ((idx >> 40) & 0xFFu64).to_u8(),
+        ((idx >> 32) & 0xFFu64).to_u8(),
+        ((idx >> 24) & 0xFFu64).to_u8(),
+        ((idx >> 16) & 0xFFu64).to_u8(),
+        ((idx >> 8) & 0xFFu64).to_u8(),
+        (idx & 0xFFu64).to_u8(),
+    ]
+    blood_solvency.Hash32 { bytes: std.crypto.keccak256(raw) }
+}
+
+priv fn push_u64_dec(mut buf: std.bytes.Bytes, v: u64) {
+    if v == 0 {
+        buf.push_byte('0')
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let count: u64 = 0
+    let cur: u64 = v
+    while cur > 0 {
+        digits[count] = (48u64 + (cur % 10)).to_u8()
+        cur = cur / 10
+        count += 1
+    }
+    let i: u64 = count
+    while i > 0 {
+        i -= 1
+        buf.push_byte(digits[i])
+    }
+}
+
+priv fn status_name(code: u32) -> str {
+    if code == STATUS_SOLVENT_VERIFIED {
+        return "SOLVENT_VERIFIED"
+    }
+    if code == STATUS_PROOF_HASH_MISMATCH {
+        return "PROOF_HASH_MISMATCH"
+    }
+    if code == STATUS_PROOF_SUM_MISMATCH {
+        return "PROOF_SUM_MISMATCH"
+    }
+    if code == STATUS_RESERVE_SHORTFALL {
+        return "RESERVE_SHORTFALL"
+    }
+    if code == STATUS_OVERFLOW {
+        return "OVERFLOW"
+    }
+    "INVALID_INPUT"
+}
+
+priv fn error_to_status(e: blood_solvency.Error) -> u32 {
+    match e {
+        .ProofHashMismatch => STATUS_PROOF_HASH_MISMATCH
+        .ProofSumMismatch => STATUS_PROOF_SUM_MISMATCH
+        .RootSumMismatch => STATUS_PROOF_SUM_MISMATCH
+        .ReserveShortfall => STATUS_RESERVE_SHORTFALL
+        .BalanceOverflow => STATUS_OVERFLOW
+        _ => STATUS_INVALID_INPUT
+    }
+}
+
+priv fn error_name(e: blood_solvency.Error) -> str {
+    match e {
+        .EmptyTree => "EmptyTree"
+        .TooManyLeaves => "TooManyLeaves"
+        .BalanceOverflow => "BalanceOverflow"
+        .InvalidProofDepth => "InvalidProofDepth"
+        .ProofHashMismatch => "ProofHashMismatch"
+        .ProofSumMismatch => "ProofSumMismatch"
+        .RootSumMismatch => "RootSumMismatch"
+        .ReserveShortfall => "ReserveShortfall"
+        .InvalidAssetId => "InvalidAssetId"
+        .InvalidCommitment => "InvalidCommitment"
+        .InvalidWireFormat => "InvalidWireFormat"
+        .DuplicateLeafIndex => "DuplicateLeafIndex"
+        .PendingBalancesPresent => "PendingBalancesPresent"
+    }
+}
+
+priv fn write_json_out(json: std.bytes.Bytes, mut out_buf: [u8], mut out_len: u32) {
+    let raw: [u8] = json.view_of()
+    let total: u64 = raw.len()
+    out_len = if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+    let copy_n: u64 = if total < out_buf.len() { total } else { out_buf.len() }
+    for i in 0..copy_n {
+        out_buf[i] = raw[i]
+    }
+}
+
+priv fn write_error_json(
+    status: u32,
+    err_str: str,
+    mut out_buf: [u8],
+    mut out_len: u32,
+) -> u32 {
+    let json: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    json.push_str("{\"status\":")
+    push_u64_dec(mut json, status.to_u64())
+    json.push_str(",\"status_name\":\"")
+    json.push_str(status_name(status))
+    json.push_str("\",\"error\":\"")
+    json.push_str(err_str)
+    json.push_str("\",\"proof_valid\":false,\"certificate_valid\":false,\"proof_steps\":[]}")
+    write_json_out(json, mut out_buf, mut out_len)
+    status
+}
+
+/// Interactive zero-import WebAssembly entrypoint for live Maxwell Merkle Sum Tree
+/// Proof-of-Solvency verification and tamper demonstration.
+///
+/// `tamper_mode`:
+/// - `0`: honest verification
+/// - `1`: shave 1 unit from target depositor balance (`STATUS_PROOF_SUM_MISMATCH = 2`)
+/// - `2`: swap sibling direction bit (`STATUS_PROOF_HASH_MISMATCH = 1`)
+/// - `3`: drop reserves below total liabilities (`STATUS_RESERVE_SHORTFALL = 3`)
+/// - `4`: inject `U256::MAX` sibling sum (`STATUS_OVERFLOW = 4`)
+///
+/// Writes a canonical UTF-8 JSON report into `out_buf` (sets `out_len` to full UTF-8 byte length)
+/// and returns the exact numeric status code (`0..=5`).
+@export("solvency_run_scenario")
+pub fn solvency_run_scenario(
+    balances: [u64],
+    reserves: u64,
+    target_idx: u64,
+    tamper_mode: u32,
+    mut out_buf: [u8],
+    mut out_len: u32,
+) -> u32 {
+    if balances.len() == 0 {
+        return write_error_json(STATUS_INVALID_INPUT, "EmptyTree", mut out_buf, mut out_len)
+    }
+    if balances.len() > blood_solvency.MAX_LEAVES {
+        return write_error_json(STATUS_INVALID_INPUT, "TooManyLeaves", mut out_buf, mut out_len)
+    }
+    if target_idx >= balances.len() {
+        return write_error_json(STATUS_INVALID_INPUT, "InvalidCommitment", mut out_buf, mut out_len)
+    }
+    if tamper_mode > TAMPER_OVERFLOW {
+        return write_error_json(STATUS_INVALID_INPUT, "InvalidCommitment", mut out_buf, mut out_len)
+    }
+
+    let asset_id: u32 = 1u32
+    let leaves: Vec<blood_solvency.LiabilityLeaf> = Vec.with_capacity<blood_solvency.LiabilityLeaf>(balances.len())
+    for i in 0..balances.len() {
+        leaves.push(blood_solvency.LiabilityLeaf.from_account(
+            asset_id,
+            "depositor-${i}",
+            make_det_salt(i),
+            blood_u256.U256.from_u64(balances[i]),
+        ))
+    }
+
+    let tree: blood_solvency.MerkleSumTree = blood_solvency.MerkleSumTree.build(asset_id, leaves) catch {
+        e => return write_error_json(error_to_status(e), error_name(e), mut out_buf, mut out_len)
+    }
+
+    let base_proof: blood_solvency.InclusionProof = tree.prove(target_idx) catch {
+        e => return write_error_json(error_to_status(e), error_name(e), mut out_buf, mut out_len)
+    }
+
+    let eff_reserves: blood_u256.U256 = blood_u256.U256.from_u64(reserves)
+    if tamper_mode == TAMPER_DROP_RESERVE {
+        if !tree.total_liabilities.is_zero() {
+            let below: blood_u256.U256 = blood_u256.saturating_sub(
+                tree.total_liabilities,
+                blood_u256.ONE,
+            )
+            if blood_u256.ge(eff_reserves, tree.total_liabilities) {
+                eff_reserves = below
+            }
+        }
+    }
+
+    let proof: blood_solvency.InclusionProof = if tamper_mode == TAMPER_SHAVE_1_UNIT {
+        let altered: blood_u256.U256 = if base_proof.balance.is_zero() {
+            blood_u256.ONE
+        } else {
+            blood_u256.saturating_sub(base_proof.balance, blood_u256.ONE)
+        }
+        blood_solvency.InclusionProof {
+            balance: altered,
+            ..base_proof
+        }
+    } else if tamper_mode == TAMPER_SWAP_SIBLING {
+        if base_proof.steps.len() > 0 {
+            let bad_steps: Vec<blood_solvency.ProofStep> = Vec.with_capacity<blood_solvency.ProofStep>(base_proof.steps.len())
+            for i in 0..base_proof.steps.len() {
+                let s: blood_solvency.ProofStep = base_proof.steps[i]
+                if i == 0 {
+                    bad_steps.push(blood_solvency.ProofStep {
+                        sibling_hash: s.sibling_hash,
+                        sibling_sum: s.sibling_sum,
+                        is_left_sibling: !s.is_left_sibling,
+                    })
+                } else {
+                    bad_steps.push(s)
+                }
+            }
+            blood_solvency.InclusionProof {
+                steps: move bad_steps,
+                ..base_proof
+            }
+        } else {
+            let bad_salt: [u8; 32] = base_proof.salt.bytes
+            bad_salt[0] = bad_salt[0] ^ 0x01u8
+            blood_solvency.InclusionProof {
+                salt: blood_solvency.Hash32 { bytes: bad_salt },
+                ..base_proof
+            }
+        }
+    } else if tamper_mode == TAMPER_OVERFLOW {
+        if base_proof.steps.len() > 0 {
+            let evil_steps: Vec<blood_solvency.ProofStep> = Vec.with_capacity<blood_solvency.ProofStep>(base_proof.steps.len())
+            for i in 0..base_proof.steps.len() {
+                let s: blood_solvency.ProofStep = base_proof.steps[i]
+                if i == 0 {
+                    evil_steps.push(blood_solvency.ProofStep {
+                        sibling_hash: s.sibling_hash,
+                        sibling_sum: blood_u256.MAX,
+                        is_left_sibling: s.is_left_sibling,
+                    })
+                } else {
+                    evil_steps.push(s)
+                }
+            }
+            let bal_for_ovf: blood_u256.U256 = if base_proof.balance.is_zero() {
+                blood_u256.ONE
+            } else {
+                base_proof.balance
+            }
+            blood_solvency.InclusionProof {
+                balance: bal_for_ovf,
+                steps: move evil_steps,
+                ..base_proof
+            }
+        } else {
+            base_proof
+        }
+    } else {
+        base_proof
+    }
+
+    // Evaluate certificate & inclusion proof independently so JSON always carries full telemetry
+    let cert_valid: bool = false
+    let cert_digest: blood_solvency.Hash32 = blood_solvency.compute_cert_digest(
+        1,
+        asset_id,
+        tree.leaf_count,
+        tree.root_hash,
+        tree.total_liabilities,
+        eff_reserves,
+    )
+    let surplus: blood_u256.U256 = blood_u256.ZERO
+    let ratio_bps: u64 = blood_solvency.compute_reserve_ratio_bps(
+        eff_reserves,
+        tree.total_liabilities,
+    )
+    let status: u32 = STATUS_SOLVENT_VERIFIED
+    let err_label: str = ""
+
+    match try blood_solvency.issue_certificate(1, tree, eff_reserves) {
+        .Ok(cert) => {
+            cert_valid = blood_solvency.verify_certificate(cert)
+            cert_digest = cert.cert_digest
+            surplus = cert.surplus
+            ratio_bps = cert.reserve_ratio_bps
+        }
+        .Err(e) => {
+            cert_valid = false
+            status = error_to_status(e)
+            err_label = error_name(e)
+        }
+    }
+
+    let proof_valid: bool = false
+    match try blood_solvency.verify_inclusion_proof_checked(
+        proof,
+        tree.root_hash,
+        tree.total_liabilities,
+    ) {
+        .Ok(_) => {
+            proof_valid = true
+        }
+        .Err(e) => {
+            proof_valid = false
+            status = error_to_status(e)
+            err_label = error_name(e)
+        }
+    }
+
+    // Build deterministic UTF-8 JSON report
+    let json: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512 + (proof.steps.len() * 160))
+    json.push_str("{\"status\":")
+    push_u64_dec(mut json, status.to_u64())
+    json.push_str(",\"status_name\":\"")
+    json.push_str(status_name(status))
+    json.push_str("\",\"error\":")
+    if err_label == "" {
+        json.push_str("null")
+    } else {
+        json.push_byte('"')
+        json.push_str(err_label)
+        json.push_byte('"')
+    }
+    json.push_str(",\"asset_id\":")
+    push_u64_dec(mut json, asset_id.to_u64())
+    json.push_str(",\"leaf_count\":")
+    push_u64_dec(mut json, tree.leaf_count)
+    json.push_str(",\"target_idx\":")
+    push_u64_dec(mut json, target_idx)
+    json.push_str(",\"tamper_mode\":")
+    push_u64_dec(mut json, tamper_mode.to_u64())
+    json.push_str(",\"root_hash\":\"")
+    json.push_str(tree.root_hash.to_hex_prefixed())
+    json.push_str("\",\"cert_digest\":\"")
+    json.push_str(cert_digest.to_hex_prefixed())
+    json.push_str("\",\"total_liabilities\":\"")
+    json.push_str(tree.total_liabilities.to_dec())
+    json.push_str("\",\"total_reserves\":\"")
+    json.push_str(eff_reserves.to_dec())
+    json.push_str("\",\"surplus\":\"")
+    json.push_str(surplus.to_dec())
+    json.push_str("\",\"reserve_ratio_bps\":")
+    push_u64_dec(mut json, ratio_bps)
+    json.push_str(",\"proof_depth\":")
+    push_u64_dec(mut json, proof.steps.len())
+    json.push_str(",\"proof_valid\":")
+    json.push_str(if proof_valid { "true" } else { "false" })
+    json.push_str(",\"certificate_valid\":")
+    json.push_str(if cert_valid { "true" } else { "false" })
+    json.push_str(",\"target_balance\":\"")
+    json.push_str(proof.balance.to_dec())
+    json.push_str("\",\"target_account_hash\":\"")
+    json.push_str(proof.account_hash.to_hex_prefixed())
+    json.push_str("\",\"proof_steps\":[")
+    for i in 0..proof.steps.len() {
+        if i > 0 {
+            json.push_byte(',')
+        }
+        let s: blood_solvency.ProofStep = proof.steps[i]
+        json.push_str("{\"sibling_hash\":\"")
+        json.push_str(s.sibling_hash.to_hex_prefixed())
+        json.push_str("\",\"sibling_sum\":\"")
+        json.push_str(s.sibling_sum.to_dec())
+        json.push_str("\",\"is_left\":")
+        json.push_str(if s.is_left_sibling { "true" } else { "false" })
+        json.push_byte('}')
+    }
+    json.push_str("]}")
+
+    write_json_out(json, mut out_buf, mut out_len)
+    status
+}
+
+/// Zero-import binary wire verifier: decodes canonical `InclusionProof` (`"BSP\x01"`) and
+/// `SolvencyCertificate` (`"BSC\x01"`) frames and verifies cryptographic self-consistency
+/// between the proof and certificate, returning the exact status code (`0..=5`).
+///
+/// SECURITY NOTE: This function checks internal cryptographic self-consistency of the supplied
+/// proof and certificate frames only. Callers MUST independently authenticate and pin
+/// `cert_digest` externally (for example against a signed attestation or published root)
+/// before trusting any solvency claim.
+@export("solvency_verify_wire")
+pub fn solvency_verify_wire(proof_wire: [u8], cert_wire: [u8]) -> u32 {
+    let proof: blood_solvency.InclusionProof = blood_solvency.decode_proof(proof_wire) catch {
+        e => return error_to_status(e)
+    }
+    let cert: blood_solvency.SolvencyCertificate = blood_solvency.decode_certificate(cert_wire) catch {
+        e => return error_to_status(e)
+    }
+    match try blood_solvency.verify_depositor_against_certificate_checked(proof, cert) {
+        .Ok(_) => STATUS_SOLVENT_VERIFIED
+        .Err(e) => error_to_status(e)
+    }
+}

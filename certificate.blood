@@ -1,0 +1,200 @@
+namespace blood_solvency
+
+// Deterministic Proof-of-Solvency certificate issuance and verification (`caps: []`, zero floats).
+
+@inline
+priv fn store_u32_be_arr117(mut out: [u8; 117], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_u64_be_arr117(mut out: [u8; 117], off: u64, v: u64) {
+    out[off] = ((v >> 56) & 0xFFu64).to_u8()
+    out[off + 1] = ((v >> 48) & 0xFFu64).to_u8()
+    out[off + 2] = ((v >> 40) & 0xFFu64).to_u8()
+    out[off + 3] = ((v >> 32) & 0xFFu64).to_u8()
+    out[off + 4] = ((v >> 24) & 0xFFu64).to_u8()
+    out[off + 5] = ((v >> 16) & 0xFFu64).to_u8()
+    out[off + 6] = ((v >> 8) & 0xFFu64).to_u8()
+    out[off + 7] = (v & 0xFFu64).to_u8()
+}
+
+/// Computes canonical certificate digest:
+/// `keccak256(DOMAIN_CERT || snapshot_id_be8 || asset_id_be4 || leaf_count_be8 || root_hash || total_liabilities_be32 || total_reserves_be32)`.
+pub fn compute_cert_digest(
+    snapshot_id: u64,
+    asset_id: u32,
+    leaf_count: u64,
+    root_hash: Hash32,
+    total_liabilities: blood_u256.U256,
+    total_reserves: blood_u256.U256,
+) -> Hash32 {
+    let preimage: [u8; 117] = [0u8; 117]
+    preimage[0] = DOMAIN_CERT
+    store_u64_be_arr117(mut preimage, 1, snapshot_id)
+    store_u32_be_arr117(mut preimage, 9, asset_id)
+    store_u64_be_arr117(mut preimage, 13, leaf_count)
+    let liab_be: [u8; 32] = total_liabilities.to_be_bytes()
+    let res_be: [u8; 32] = total_reserves.to_be_bytes()
+    for i in 0..32 {
+        preimage[21 + i] = root_hash.bytes[i]
+        preimage[53 + i] = liab_be[i]
+        preimage[85 + i] = res_be[i]
+    }
+    Hash32 { bytes: std.crypto.keccak256(preimage) }
+}
+
+/// Computes exact integer reserve ratio in basis points (`floor(total_reserves * 10_000 / total_liabilities)`),
+/// using 512-bit widening multiplication + division (zero floats, zero overflow).
+/// Returns `10_000` when `total_liabilities == 0`, and saturates at `std.u64.MAX` if the ratio exceeds `u64::MAX`.
+pub fn compute_reserve_ratio_bps(
+    total_reserves: blood_u256.U256,
+    total_liabilities: blood_u256.U256,
+) -> u64 {
+    let scaled: blood_u256.U512 = blood_u256.widening_mul(
+        total_reserves,
+        blood_u256.U256.from_u64(10_000),
+    )
+    let (q, _rem) = blood_u256.u512_div_rem_u256(scaled, total_liabilities) catch {
+        blood_u256.Error.DivisionByZero => return 10_000
+        blood_u256.Error.Overflow => return std.u64.MAX
+        blood_u256.Error.Underflow => return 0
+        blood_u256.Error.InvalidLength => return std.u64.MAX
+        blood_u256.Error.InvalidHex => return std.u64.MAX
+        blood_u256.Error.InvalidDecimal => return std.u64.MAX
+    }
+    if (q.w1 | q.w2 | q.w3 | q.w4 | q.w5 | q.w6 | q.w7) != 0 {
+        return std.u64.MAX
+    }
+    q.w0
+}
+
+/// Issues a canonical `SolvencyCertificate` for `tree` against attested `total_reserves`.
+/// Fails with `Error.ReserveShortfall` whenever `total_reserves < tree.total_liabilities`.
+pub fn issue_certificate(
+    snapshot_id: u64,
+    tree: MerkleSumTree,
+    total_reserves: blood_u256.U256,
+) -> SolvencyCertificate fails { Error } {
+    if tree.asset_id == 0u32 {
+        fail Error.InvalidAssetId
+    }
+    if tree.leaf_count == 0 {
+        fail Error.EmptyTree
+    }
+    if tree.leaf_count > MAX_LEAVES {
+        fail Error.TooManyLeaves
+    }
+    let surplus: blood_u256.U256 = blood_u256.checked_sub(total_reserves, tree.total_liabilities) catch {
+        _ => fail Error.ReserveShortfall
+    }
+    let reserve_ratio_bps: u64 = compute_reserve_ratio_bps(total_reserves, tree.total_liabilities)
+    let cert_digest: Hash32 = compute_cert_digest(
+        snapshot_id,
+        tree.asset_id,
+        tree.leaf_count,
+        tree.root_hash,
+        tree.total_liabilities,
+        total_reserves,
+    )
+    SolvencyCertificate {
+        snapshot_id,
+        asset_id: tree.asset_id,
+        leaf_count: tree.leaf_count,
+        root_hash: tree.root_hash,
+        total_liabilities: tree.total_liabilities,
+        total_reserves,
+        surplus,
+        reserve_ratio_bps,
+        cert_digest,
+    }
+}
+
+/// Strictly validates a `SolvencyCertificate`, failing with the exact typed `Error` if insolvent or tampered.
+pub fn verify_certificate_checked(cert: SolvencyCertificate) fails { Error } {
+    if cert.asset_id == 0u32 {
+        fail Error.InvalidAssetId
+    }
+    if cert.leaf_count == 0 {
+        fail Error.EmptyTree
+    }
+    if cert.leaf_count > MAX_LEAVES {
+        fail Error.TooManyLeaves
+    }
+    let expected_surplus: blood_u256.U256 = blood_u256.checked_sub(
+        cert.total_reserves,
+        cert.total_liabilities,
+    ) catch {
+        _ => fail Error.ReserveShortfall
+    }
+    if cert.surplus != expected_surplus {
+        fail Error.InvalidCommitment
+    }
+    let expected_bps: u64 = compute_reserve_ratio_bps(cert.total_reserves, cert.total_liabilities)
+    if cert.reserve_ratio_bps != expected_bps {
+        fail Error.InvalidCommitment
+    }
+    let expected_digest: Hash32 = compute_cert_digest(
+        cert.snapshot_id,
+        cert.asset_id,
+        cert.leaf_count,
+        cert.root_hash,
+        cert.total_liabilities,
+        cert.total_reserves,
+    )
+    if !Hash32.ct_eq(cert.cert_digest, expected_digest) {
+        fail Error.InvalidCommitment
+    }
+}
+
+/// Boolean wrapper over `verify_certificate_checked`.
+pub fn verify_certificate(cert: SolvencyCertificate) -> bool {
+    (try verify_certificate_checked(cert)).is_ok()
+}
+
+/// Strictly verifies BOTH the `SolvencyCertificate` AND that `proof` is an authentic inclusion
+/// proof matching that exact certificate (`asset_id`, `leaf_count`, `root_hash`, `total_liabilities`).
+pub fn verify_depositor_against_certificate_checked(
+    proof: InclusionProof,
+    cert: SolvencyCertificate,
+) fails { Error } {
+    verify_certificate_checked(cert)?
+    if proof.asset_id != cert.asset_id {
+        fail Error.InvalidAssetId
+    }
+    if proof.leaf_count != cert.leaf_count {
+        fail Error.InvalidCommitment
+    }
+    verify_inclusion_proof_checked(proof, cert.root_hash, cert.total_liabilities)?
+}
+
+/// Boolean wrapper over `verify_depositor_against_certificate_checked`.
+pub fn verify_depositor_against_certificate(
+    proof: InclusionProof,
+    cert: SolvencyCertificate,
+) -> bool {
+    (try verify_depositor_against_certificate_checked(proof, cert)).is_ok()
+}
+
+/// Strictly verifies BOTH the `SolvencyCertificate` AND a batch of distinct `InclusionProof`s
+/// matching that exact certificate (`asset_id`, `leaf_count`, `root_hash`, `total_liabilities`).
+/// Returns the exact checked `U256` sum of all verified depositor leaf balances.
+pub fn verify_batch_against_certificate_checked(
+    proofs: [InclusionProof],
+    cert: SolvencyCertificate,
+) -> blood_u256.U256 fails { Error } {
+    verify_certificate_checked(cert)?
+    if proofs.len() == 0 {
+        fail Error.EmptyTree
+    }
+    if proofs[0].asset_id != cert.asset_id {
+        fail Error.InvalidAssetId
+    }
+    if proofs[0].leaf_count != cert.leaf_count {
+        fail Error.InvalidCommitment
+    }
+    verify_batch_inclusion_proofs(proofs, cert.root_hash, cert.total_liabilities)?
+}

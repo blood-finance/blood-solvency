@@ -1,0 +1,273 @@
+namespace blood_solvency
+
+// Compact, deterministic big-endian binary wire codecs for `InclusionProof` and
+// `SolvencyCertificate`, suitable for CLI interchange, storage, and 0-import WASM ABI.
+
+/// Fixed magic header (`"BSP\x01"`) for binary `InclusionProof` wire frames.
+pub const PROOF_WIRE_MAGIC: [u8; 4] = [0x42u8, 0x53u8, 0x50u8, 0x01u8]
+
+/// Fixed magic header (`"BSC\x01"`) for binary `SolvencyCertificate` wire frames.
+pub const CERT_WIRE_MAGIC: [u8; 4] = [0x42u8, 0x53u8, 0x43u8, 0x01u8]
+
+/// Exact byte length of a binary `SolvencyCertificate` wire frame.
+pub const CERT_WIRE_LEN: u64 = 192
+
+/// Exact byte length of the fixed `InclusionProof` header before variable `ProofStep` entries.
+pub const PROOF_WIRE_HEADER_LEN: u64 = 186
+
+/// Exact byte length of each encoded `ProofStep` (`32B hash + 32B sum + 1B is_left`).
+pub const PROOF_STEP_WIRE_LEN: u64 = 65
+
+@inline
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+@inline
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+@inline
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56) & 0xFFu64).to_u8())
+    out.push(((v >> 48) & 0xFFu64).to_u8())
+    out.push(((v >> 40) & 0xFFu64).to_u8())
+    out.push(((v >> 32) & 0xFFu64).to_u8())
+    out.push(((v >> 24) & 0xFFu64).to_u8())
+    out.push(((v >> 16) & 0xFFu64).to_u8())
+    out.push(((v >> 8) & 0xFFu64).to_u8())
+    out.push((v & 0xFFu64).to_u8())
+}
+
+@inline
+priv fn push_hash32(mut out: Vec<u8>, h: Hash32) {
+    for i in 0..32 {
+        out.push(h.bytes[i])
+    }
+}
+
+@inline
+priv fn push_u256_be(mut out: Vec<u8>, v: blood_u256.U256) {
+    let b: [u8; 32] = v.to_be_bytes()
+    for i in 0..32 {
+        out.push(b[i])
+    }
+}
+
+@inline
+priv fn read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1].to_u16()
+}
+
+@inline
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1].to_u32() << 16u32)
+        | (data[off + 2].to_u32() << 8u32)
+        | data[off + 3].to_u32()
+}
+
+@inline
+priv fn read_u64_be(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 56)
+        | (data[off + 1].to_u64() << 48)
+        | (data[off + 2].to_u64() << 40)
+        | (data[off + 3].to_u64() << 32)
+        | (data[off + 4].to_u64() << 24)
+        | (data[off + 5].to_u64() << 16)
+        | (data[off + 6].to_u64() << 8)
+        | data[off + 7].to_u64()
+}
+
+@inline
+priv fn read_hash32(data: [u8], off: u64) -> Hash32 {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = data[off + i]
+    }
+    Hash32 { bytes: out }
+}
+
+@inline
+priv fn read_u256_be(data: [u8], off: u64) -> blood_u256.U256 fails { Error } {
+    blood_u256.U256.from_be_bytes(data[off..(off + 32)]) catch {
+        _ => fail Error.InvalidWireFormat
+    }
+}
+
+@inline
+priv fn store_u32_be_arr192(mut out: [u8; 192], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_u64_be_arr192(mut out: [u8; 192], off: u64, v: u64) {
+    out[off] = ((v >> 56) & 0xFFu64).to_u8()
+    out[off + 1] = ((v >> 48) & 0xFFu64).to_u8()
+    out[off + 2] = ((v >> 40) & 0xFFu64).to_u8()
+    out[off + 3] = ((v >> 32) & 0xFFu64).to_u8()
+    out[off + 4] = ((v >> 24) & 0xFFu64).to_u8()
+    out[off + 5] = ((v >> 16) & 0xFFu64).to_u8()
+    out[off + 6] = ((v >> 8) & 0xFFu64).to_u8()
+    out[off + 7] = (v & 0xFFu64).to_u8()
+}
+
+/// Encodes an `InclusionProof` into its canonical deterministic binary wire representation.
+pub fn encode_proof(proof: InclusionProof) -> Vec<u8> fails { Error } {
+    if proof.steps.len() > MAX_TREE_DEPTH {
+        fail Error.InvalidProofDepth
+    }
+    let total_len: u64 = PROOF_WIRE_HEADER_LEN + (proof.steps.len() * PROOF_STEP_WIRE_LEN)
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_len)
+    for i in 0..4 {
+        out.push(PROOF_WIRE_MAGIC[i])
+    }
+    push_u32_be(mut out, proof.asset_id)
+    push_u64_be(mut out, proof.leaf_index)
+    push_u64_be(mut out, proof.leaf_count)
+    push_hash32(mut out, proof.account_hash)
+    push_hash32(mut out, proof.salt)
+    push_u256_be(mut out, proof.balance)
+    push_hash32(mut out, proof.claimed_root_hash)
+    push_u256_be(mut out, proof.claimed_total_liabilities)
+    push_u16_be(mut out, proof.steps.len().to_u16())
+    for i in 0..proof.steps.len() {
+        let step: ProofStep = proof.steps[i]
+        push_hash32(mut out, step.sibling_hash)
+        push_u256_be(mut out, step.sibling_sum)
+        out.push(if step.is_left_sibling { 1u8 } else { 0u8 })
+    }
+    out
+}
+
+/// Decodes a canonical binary `InclusionProof` frame, rejecting truncated frames,
+/// bad magic/version headers, excessive step counts, non-boolean direction bytes,
+/// and any trailing garbage bytes.
+pub fn decode_proof(data: [u8]) -> InclusionProof fails { Error } {
+    if data.len() < PROOF_WIRE_HEADER_LEN {
+        fail Error.InvalidWireFormat
+    }
+    for i in 0..4 {
+        if data[i] != PROOF_WIRE_MAGIC[i] {
+            fail Error.InvalidWireFormat
+        }
+    }
+    let asset_id: u32 = read_u32_be(data, 4)
+    let leaf_index: u64 = read_u64_be(data, 8)
+    let leaf_count: u64 = read_u64_be(data, 16)
+    if asset_id == 0u32 || leaf_count == 0 || leaf_count > MAX_LEAVES || leaf_index >= leaf_count {
+        fail Error.InvalidWireFormat
+    }
+    let account_hash: Hash32 = read_hash32(data, 24)
+    let salt: Hash32 = read_hash32(data, 56)
+    let balance: blood_u256.U256 = read_u256_be(data, 88)?
+    let claimed_root_hash: Hash32 = read_hash32(data, 120)
+    let claimed_total_liabilities: blood_u256.U256 = read_u256_be(data, 152)?
+    let step_count: u64 = read_u16_be(data, 184).to_u64()
+    if step_count != expected_tree_depth(leaf_count) {
+        fail Error.InvalidWireFormat
+    }
+    let expected_len: u64 = PROOF_WIRE_HEADER_LEN + (step_count * PROOF_STEP_WIRE_LEN)
+    if data.len() != expected_len {
+        fail Error.InvalidWireFormat
+    }
+    let steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(step_count)
+    let off: u64 = PROOF_WIRE_HEADER_LEN
+    for _ in 0..step_count {
+        let sib_hash: Hash32 = read_hash32(data, off)
+        let sib_sum: blood_u256.U256 = read_u256_be(data, off + 32)?
+        let flag: u8 = data[off + 64]
+        let is_left: bool = if flag == 0u8 {
+            false
+        } else if flag == 1u8 {
+            true
+        } else {
+            fail Error.InvalidWireFormat
+        }
+        steps.push(ProofStep {
+            sibling_hash: sib_hash,
+            sibling_sum: sib_sum,
+            is_left_sibling: is_left,
+        })
+        off += PROOF_STEP_WIRE_LEN
+    }
+    InclusionProof {
+        asset_id,
+        leaf_index,
+        leaf_count,
+        account_hash,
+        salt,
+        balance,
+        steps: move steps,
+        claimed_root_hash,
+        claimed_total_liabilities,
+    }
+}
+
+/// Encodes a `SolvencyCertificate` into a fixed 192-byte canonical binary frame.
+pub fn encode_certificate(cert: SolvencyCertificate) -> [u8; 192] {
+    let out: [u8; 192] = [0u8; 192]
+    for i in 0..4 {
+        out[i] = CERT_WIRE_MAGIC[i]
+    }
+    store_u64_be_arr192(mut out, 4, cert.snapshot_id)
+    store_u32_be_arr192(mut out, 12, cert.asset_id)
+    store_u64_be_arr192(mut out, 16, cert.leaf_count)
+    let liab_be: [u8; 32] = cert.total_liabilities.to_be_bytes()
+    let res_be: [u8; 32] = cert.total_reserves.to_be_bytes()
+    let sur_be: [u8; 32] = cert.surplus.to_be_bytes()
+    for i in 0..32 {
+        out[24 + i] = cert.root_hash.bytes[i]
+        out[56 + i] = liab_be[i]
+        out[88 + i] = res_be[i]
+        out[120 + i] = sur_be[i]
+    }
+    store_u64_be_arr192(mut out, 152, cert.reserve_ratio_bps)
+    for i in 0..32 {
+        out[160 + i] = cert.cert_digest.bytes[i]
+    }
+    out
+}
+
+/// Decodes a fixed 192-byte binary `SolvencyCertificate` wire frame.
+pub fn decode_certificate(data: [u8]) -> SolvencyCertificate fails { Error } {
+    if data.len() != CERT_WIRE_LEN {
+        fail Error.InvalidWireFormat
+    }
+    for i in 0..4 {
+        if data[i] != CERT_WIRE_MAGIC[i] {
+            fail Error.InvalidWireFormat
+        }
+    }
+    let snapshot_id: u64 = read_u64_be(data, 4)
+    let asset_id: u32 = read_u32_be(data, 12)
+    let leaf_count: u64 = read_u64_be(data, 16)
+    if asset_id == 0u32 || leaf_count == 0 || leaf_count > MAX_LEAVES {
+        fail Error.InvalidWireFormat
+    }
+    let root_hash: Hash32 = read_hash32(data, 24)
+    let total_liabilities: blood_u256.U256 = read_u256_be(data, 56)?
+    let total_reserves: blood_u256.U256 = read_u256_be(data, 88)?
+    let surplus: blood_u256.U256 = read_u256_be(data, 120)?
+    let reserve_ratio_bps: u64 = read_u64_be(data, 152)
+    let cert_digest: Hash32 = read_hash32(data, 160)
+    SolvencyCertificate {
+        snapshot_id,
+        asset_id,
+        leaf_count,
+        root_hash,
+        total_liabilities,
+        total_reserves,
+        surplus,
+        reserve_ratio_bps,
+        cert_digest,
+    }
+}

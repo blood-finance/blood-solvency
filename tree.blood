@@ -1,0 +1,490 @@
+namespace blood_solvency
+
+// Pure-Blood, zero-capability (`caps: []`), zero-float Maxwell Merkle Sum Tree.
+//
+// Security properties:
+// - Domain-separated Keccak-256 hashing across leaves (0x00), internal nodes (0x01),
+//   account commitments (0x02), certificates (0x03), odd-level empty pads (0x04),
+//   split-account salt derivations (0x05), ledger salt derivations (0x06),
+//   and ledger account commitments (0x07).
+// - Asset ID binding (`asset_id_be4`) inside every hash prevents cross-asset proof replay.
+// - Odd levels pad with canonical zero-sum `hash_empty_pad(asset_id, level)` instead of
+//   duplicating the rightmost leaf (eliminates liability double-counting and CVE-2012-2459
+//   sibling-duplication malleability).
+// - Checked 256-bit arithmetic (`blood_u256.checked_add`) at every build and verify step
+//   makes modular balance wrap-around / negative-liability forgery impossible.
+
+@inline
+priv fn write_u32_be_to_bytes(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte((v & 0xFFu32).to_u8())
+}
+
+@inline
+priv fn store_u32_be_arr101(mut out: [u8; 101], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_u32_be_arr133(mut out: [u8; 133], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_u32_be_arr9(mut out: [u8; 9], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_u32_be_arr45(mut out: [u8; 45], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_u64_be_arr45(mut out: [u8; 45], off: u64, v: u64) {
+    out[off] = ((v >> 56) & 0xFFu64).to_u8()
+    out[off + 1] = ((v >> 48) & 0xFFu64).to_u8()
+    out[off + 2] = ((v >> 40) & 0xFFu64).to_u8()
+    out[off + 3] = ((v >> 32) & 0xFFu64).to_u8()
+    out[off + 4] = ((v >> 24) & 0xFFu64).to_u8()
+    out[off + 5] = ((v >> 16) & 0xFFu64).to_u8()
+    out[off + 6] = ((v >> 8) & 0xFFu64).to_u8()
+    out[off + 7] = (v & 0xFFu64).to_u8()
+}
+
+/// Computes `keccak256(DOMAIN_ACCOUNT || asset_id_be4 || account_id_bytes)`.
+pub fn hash_account_id(asset_id: u32, account_id: str) -> Hash32 {
+    let raw: [u8] = account_id
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5 + raw.len())
+    buf.push_byte(DOMAIN_ACCOUNT)
+    write_u32_be_to_bytes(mut buf, asset_id)
+    buf.push_bytes(raw)
+    Hash32 { bytes: std.crypto.keccak256(buf.view_of()) }
+}
+
+/// Computes `keccak256(DOMAIN_LEAF || asset_id_be4 || account_hash || salt || balance_be32)`.
+pub fn hash_leaf(
+    asset_id: u32,
+    account_hash: Hash32,
+    salt: Hash32,
+    balance: blood_u256.U256,
+) -> Hash32 {
+    let preimage: [u8; 101] = [0u8; 101]
+    preimage[0] = DOMAIN_LEAF
+    store_u32_be_arr101(mut preimage, 1, asset_id)
+    for i in 0..32 {
+        preimage[5 + i] = account_hash.bytes[i]
+        preimage[37 + i] = salt.bytes[i]
+    }
+    let bal_be: [u8; 32] = balance.to_be_bytes()
+    for i in 0..32 {
+        preimage[69 + i] = bal_be[i]
+    }
+    Hash32 { bytes: std.crypto.keccak256(preimage) }
+}
+
+/// Computes `keccak256(DOMAIN_INTERNAL || asset_id_be4 || left_hash || left_sum_be32 || right_hash || right_sum_be32)`.
+pub fn hash_internal(
+    asset_id: u32,
+    left_hash: Hash32,
+    left_sum: blood_u256.U256,
+    right_hash: Hash32,
+    right_sum: blood_u256.U256,
+) -> Hash32 {
+    let preimage: [u8; 133] = [0u8; 133]
+    preimage[0] = DOMAIN_INTERNAL
+    store_u32_be_arr133(mut preimage, 1, asset_id)
+    let lsum_be: [u8; 32] = left_sum.to_be_bytes()
+    let rsum_be: [u8; 32] = right_sum.to_be_bytes()
+    for i in 0..32 {
+        preimage[5 + i] = left_hash.bytes[i]
+        preimage[37 + i] = lsum_be[i]
+        preimage[69 + i] = right_hash.bytes[i]
+        preimage[101 + i] = rsum_be[i]
+    }
+    Hash32 { bytes: std.crypto.keccak256(preimage) }
+}
+
+/// Computes the canonical zero-sum odd-level padding node hash:
+/// `keccak256(DOMAIN_EMPTY_PAD || asset_id_be4 || level_be4)`.
+pub fn hash_empty_pad(asset_id: u32, level: u32) -> Hash32 {
+    let preimage: [u8; 9] = [0u8; 9]
+    preimage[0] = DOMAIN_EMPTY_PAD
+    store_u32_be_arr9(mut preimage, 1, asset_id)
+    store_u32_be_arr9(mut preimage, 5, level)
+    Hash32 { bytes: std.crypto.keccak256(preimage) }
+}
+
+/// Computes the exact required proof depth (`ceil(log2(leaf_count))`) for `leaf_count >= 1`
+/// (returns `0` for `leaf_count <= 1`, overflow-free up to `std.u64.MAX`).
+pub fn expected_tree_depth(leaf_count: u64) -> u64 {
+    let depth: u64 = 0
+    let width: u64 = leaf_count
+    while width > 1 {
+        width = (width / 2) + (width & 1)
+        depth += 1
+    }
+    depth
+}
+
+/// Deterministic salt derivation for split-account blinding:
+/// `keccak256(DOMAIN_SPLIT_SALT || asset_id_be4 || master_salt || part_index_be8)`.
+pub fn derive_split_salt(asset_id: u32, master_salt: Hash32, part_index: u64) -> Hash32 {
+    let preimage: [u8; 45] = [0u8; 45]
+    preimage[0] = DOMAIN_SPLIT_SALT
+    store_u32_be_arr45(mut preimage, 1, asset_id)
+    for i in 0..32 {
+        preimage[5 + i] = master_salt.bytes[i]
+    }
+    store_u64_be_arr45(mut preimage, 37, part_index)
+    Hash32 { bytes: std.crypto.keccak256(preimage) }
+}
+
+/// Deterministically splits a depositor's liability `balance` into `k` blinded leaves whose exact
+/// `U256` sum equals `balance`, using distinct salts `H(DOMAIN_SPLIT_SALT || asset_id || master_salt || i)`
+/// so sibling sums along inclusion proofs do not reveal large single-account balances.
+pub fn split_liability(
+    asset_id: u32,
+    account_id: str,
+    master_salt: Hash32,
+    balance: blood_u256.U256,
+    k: u64,
+) -> Vec<LiabilityLeaf> fails { Error } {
+    if asset_id == 0u32 {
+        fail Error.InvalidAssetId
+    }
+    if k == 0 || k > MAX_LEAVES {
+        fail Error.InvalidCommitment
+    }
+    let acct_hash: Hash32 = hash_account_id(asset_id, account_id)
+    let (base, rem) = blood_u256.div_rem(balance, blood_u256.U256.from_u64(k))
+    let rem_u64: u64 = rem.w0
+    let out: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(k)
+    for i in 0..k {
+        let part: blood_u256.U256 = if i < rem_u64 {
+            blood_u256.checked_add(base, blood_u256.ONE) catch {
+                _ => fail Error.BalanceOverflow
+            }
+        } else {
+            base
+        }
+        let salt_i: Hash32 = derive_split_salt(asset_id, master_salt, i)
+        out.push(LiabilityLeaf {
+            account_hash: acct_hash,
+            salt: salt_i,
+            balance: part,
+        })
+    }
+    out
+}
+
+/// Built Maxwell Merkle Sum Tree storing all bottom-up levels for O(log N) inclusion proof generation.
+pub struct MerkleSumTree {
+    pub asset_id: u32
+    pub leaf_count: u64
+    pub depth: u64
+    pub root_hash: Hash32
+    pub total_liabilities: blood_u256.U256
+    priv leaves: Vec<LiabilityLeaf>
+    priv levels: Vec<Vec<TreeNode>>
+}
+
+/// Builds a verified Maxwell Merkle Sum Tree from `leaves` for `asset_id` (`asset_id != 0`).
+///
+/// Enforces:
+/// - `1 <= leaves.len() <= MAX_LEAVES` (`Error.EmptyTree` / `Error.TooManyLeaves`)
+/// - Odd levels pad with zero-sum `hash_empty_pad(asset_id, level)` (never duplicates rightmost leaf)
+/// - Checked `U256` summation at every internal node (`Error.BalanceOverflow`)
+pub fn MerkleSumTree.build(asset_id: u32, leaves: [LiabilityLeaf]) -> MerkleSumTree fails { Error } {
+    if asset_id == 0u32 {
+        fail Error.InvalidAssetId
+    }
+    if leaves.len() == 0 {
+        fail Error.EmptyTree
+    }
+    if leaves.len() > MAX_LEAVES {
+        fail Error.TooManyLeaves
+    }
+
+    let n: u64 = leaves.len()
+    let stored_leaves: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(n)
+    let level0: Vec<TreeNode> = Vec.with_capacity<TreeNode>(n)
+    for i in 0..n {
+        let leaf: LiabilityLeaf = leaves[i].clone()
+        let lh: Hash32 = hash_leaf(asset_id, leaf.account_hash, leaf.salt, leaf.balance)
+        level0.push(TreeNode {
+            hash: lh,
+            sum: leaf.balance,
+        })
+        stored_leaves.push(move leaf)
+    }
+
+    let depth: u64 = expected_tree_depth(n)
+    let levels: Vec<Vec<TreeNode>> = Vec.with_capacity<Vec<TreeNode>>(depth + 1)
+    levels.push(move level0)
+
+    let lvl_idx: u64 = 0
+    while levels[lvl_idx].len() > 1 {
+        let cur_len: u64 = levels[lvl_idx].len()
+        let next_len: u64 = (cur_len / 2) + (cur_len & 1)
+        let next_level: Vec<TreeNode> = Vec.with_capacity<TreeNode>(next_len)
+        let pad_hash: Hash32 = hash_empty_pad(asset_id, lvl_idx.to_u32())
+
+        let p: u64 = 0
+        while p < cur_len {
+            let left: TreeNode = levels[lvl_idx][p]
+            let right: TreeNode = if p + 1 < cur_len {
+                levels[lvl_idx][p + 1]
+            } else {
+                TreeNode {
+                    hash: pad_hash,
+                    sum: blood_u256.ZERO,
+                }
+            }
+            let parent_sum: blood_u256.U256 = blood_u256.checked_add(left.sum, right.sum) catch {
+                _ => fail Error.BalanceOverflow
+            }
+            let parent_hash: Hash32 = hash_internal(
+                asset_id,
+                left.hash,
+                left.sum,
+                right.hash,
+                right.sum,
+            )
+            next_level.push(TreeNode {
+                hash: parent_hash,
+                sum: parent_sum,
+            })
+            p += 2
+        }
+
+        levels.push(move next_level)
+        lvl_idx += 1
+    }
+
+    let root_node: TreeNode = levels[lvl_idx][0]
+    MerkleSumTree {
+        asset_id,
+        leaf_count: n,
+        depth: lvl_idx,
+        root_hash: root_node.hash,
+        total_liabilities: root_node.sum,
+        leaves: move stored_leaves,
+        levels: move levels,
+    }
+}
+
+/// Returns the `LiabilityLeaf` stored at `leaf_index`.
+pub fn MerkleSumTree.leaf_at(tree: MerkleSumTree, leaf_index: u64) -> LiabilityLeaf fails { Error } {
+    if leaf_index >= tree.leaf_count {
+        fail Error.InvalidCommitment
+    }
+    tree.leaves[leaf_index]
+}
+
+/// Generates a self-contained Maxwell Merkle Sum Tree `InclusionProof` for `leaf_index`.
+pub fn MerkleSumTree.prove(tree: MerkleSumTree, leaf_index: u64) -> InclusionProof fails { Error } {
+    if leaf_index >= tree.leaf_count {
+        fail Error.InvalidCommitment
+    }
+    let leaf: LiabilityLeaf = tree.leaves[leaf_index]
+    let steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(tree.depth)
+    let idx: u64 = leaf_index
+
+    for lvl in 0..tree.depth {
+        let cur_len: u64 = tree.levels[lvl].len()
+        if (idx & 1) == 1 {
+            let sib: TreeNode = tree.levels[lvl][idx - 1]
+            steps.push(ProofStep {
+                sibling_hash: sib.hash,
+                sibling_sum: sib.sum,
+                is_left_sibling: true,
+            })
+        } else {
+            if idx + 1 < cur_len {
+                let sib: TreeNode = tree.levels[lvl][idx + 1]
+                steps.push(ProofStep {
+                    sibling_hash: sib.hash,
+                    sibling_sum: sib.sum,
+                    is_left_sibling: false,
+                })
+            } else {
+                steps.push(ProofStep {
+                    sibling_hash: hash_empty_pad(tree.asset_id, lvl.to_u32()),
+                    sibling_sum: blood_u256.ZERO,
+                    is_left_sibling: false,
+                })
+            }
+        }
+        idx = idx / 2
+    }
+
+    InclusionProof {
+        asset_id: tree.asset_id,
+        leaf_index,
+        leaf_count: tree.leaf_count,
+        account_hash: leaf.account_hash,
+        salt: leaf.salt,
+        balance: leaf.balance,
+        steps: move steps,
+        claimed_root_hash: tree.root_hash,
+        claimed_total_liabilities: tree.total_liabilities,
+    }
+}
+
+/// Strictly verifies a Maxwell Merkle Sum Tree `InclusionProof` against `(expected_root_hash, expected_total_liabilities)`,
+/// returning the exact typed `Error` variant on any forgery or malformed proof.
+pub fn verify_inclusion_proof_checked(
+    proof: InclusionProof,
+    expected_root_hash: Hash32,
+    expected_total_liabilities: blood_u256.U256,
+) fails { Error } {
+    if proof.asset_id == 0u32 {
+        fail Error.InvalidAssetId
+    }
+    if proof.leaf_count == 0 {
+        fail Error.EmptyTree
+    }
+    if proof.leaf_count > MAX_LEAVES {
+        fail Error.TooManyLeaves
+    }
+    if proof.leaf_index >= proof.leaf_count {
+        fail Error.InvalidCommitment
+    }
+    let req_depth: u64 = expected_tree_depth(proof.leaf_count)
+    if proof.steps.len() != req_depth {
+        fail Error.InvalidProofDepth
+    }
+
+    let cur_hash: Hash32 = hash_leaf(
+        proof.asset_id,
+        proof.account_hash,
+        proof.salt,
+        proof.balance,
+    )
+    let cur_sum: blood_u256.U256 = proof.balance
+    let path_bits_valid: bool = true
+    let level_width: u64 = proof.leaf_count
+
+    for lvl in 0..proof.steps.len() {
+        let step: ProofStep = proof.steps[lvl]
+        let idx: u64 = proof.leaf_index >> lvl
+        let expected_is_left: bool = (idx & 1) == 1
+        if step.is_left_sibling != expected_is_left {
+            path_bits_valid = false
+        }
+        let next_sum: blood_u256.U256 = blood_u256.checked_add(cur_sum, step.sibling_sum) catch {
+            _ => fail Error.BalanceOverflow
+        }
+        let pad: Hash32 = hash_empty_pad(proof.asset_id, lvl.to_u32())
+        if !expected_is_left && (idx + 1 == level_width) {
+            if step.sibling_sum != blood_u256.ZERO {
+                fail Error.ProofSumMismatch
+            }
+            if !Hash32.ct_eq(step.sibling_hash, pad) {
+                fail Error.InvalidCommitment
+            }
+        } else {
+            if Hash32.ct_eq(step.sibling_hash, pad) {
+                fail Error.InvalidCommitment
+            }
+        }
+        let next_hash: Hash32 = if step.is_left_sibling {
+            hash_internal(proof.asset_id, step.sibling_hash, step.sibling_sum, cur_hash, cur_sum)
+        } else {
+            hash_internal(proof.asset_id, cur_hash, cur_sum, step.sibling_hash, step.sibling_sum)
+        }
+        cur_hash = next_hash
+        cur_sum = next_sum
+        level_width = (level_width / 2) + (level_width & 1)
+    }
+
+    if cur_sum != expected_total_liabilities {
+        fail Error.ProofSumMismatch
+    }
+    if !Hash32.ct_eq(cur_hash, expected_root_hash) {
+        fail Error.ProofHashMismatch
+    }
+    if !path_bits_valid {
+        fail Error.ProofHashMismatch
+    }
+    if proof.claimed_total_liabilities != expected_total_liabilities {
+        fail Error.RootSumMismatch
+    }
+    if !Hash32.ct_eq(proof.claimed_root_hash, expected_root_hash) {
+        fail Error.ProofHashMismatch
+    }
+}
+
+/// Boolean wrapper over `verify_inclusion_proof_checked`.
+pub fn verify_inclusion_proof(
+    proof: InclusionProof,
+    expected_root_hash: Hash32,
+    expected_total_liabilities: blood_u256.U256,
+) -> bool {
+    (try verify_inclusion_proof_checked(proof, expected_root_hash, expected_total_liabilities)).is_ok()
+}
+
+/// Verifies a batch of distinct inclusion proofs (for example, all `k` split-account leaves
+/// belonging to one depositor) against `(expected_root_hash, expected_total_liabilities)`.
+/// Enforces consistent `asset_id` and `leaf_count`, rejects duplicate `leaf_index` values with
+/// `Error.DuplicateLeafIndex`, bounds batch cardinality by `first_leaf_count <= MAX_LEAVES`,
+/// verifies `total_verified <= expected_total_liabilities`, and returns the checked sum of all
+/// verified leaf balances.
+pub fn verify_batch_inclusion_proofs(
+    proofs: [InclusionProof],
+    expected_root_hash: Hash32,
+    expected_total_liabilities: blood_u256.U256,
+) -> blood_u256.U256 fails { Error } {
+    if proofs.len() == 0 {
+        fail Error.EmptyTree
+    }
+    if proofs.len() > MAX_LEAVES {
+        fail Error.TooManyLeaves
+    }
+    let first_asset_id: u32 = proofs[0].asset_id
+    let first_leaf_count: u64 = proofs[0].leaf_count
+    if first_leaf_count == 0 {
+        fail Error.EmptyTree
+    }
+    if proofs.len() > first_leaf_count {
+        fail Error.InvalidCommitment
+    }
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    let total_verified: blood_u256.U256 = blood_u256.ZERO
+    for i in 0..proofs.len() {
+        let p: InclusionProof = proofs[i]
+        if p.asset_id != first_asset_id {
+            fail Error.InvalidAssetId
+        }
+        if p.leaf_count != first_leaf_count {
+            fail Error.InvalidCommitment
+        }
+        if seen.lookup(p.leaf_index) is .Some(_) {
+            fail Error.DuplicateLeafIndex
+        }
+        seen.insert(p.leaf_index, true)
+        verify_inclusion_proof_checked(p, expected_root_hash, expected_total_liabilities)?
+        total_verified = blood_u256.checked_add(total_verified, p.balance) catch {
+            _ => fail Error.BalanceOverflow
+        }
+    }
+    if blood_u256.gt(total_verified, expected_total_liabilities) {
+        fail Error.ProofSumMismatch
+    }
+    total_verified
+}

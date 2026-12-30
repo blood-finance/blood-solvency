@@ -1,0 +1,101 @@
+namespace blood_solvency
+
+priv fn make_bench_leaves(count: u64) -> Vec<LiabilityLeaf> {
+    let leaves: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(count)
+    for i in 0..count {
+        let seed_bytes: [u8; 8] = [
+            ((i >> 56) & 0xFFu64).to_u8(),
+            ((i >> 48) & 0xFFu64).to_u8(),
+            ((i >> 40) & 0xFFu64).to_u8(),
+            ((i >> 32) & 0xFFu64).to_u8(),
+            ((i >> 24) & 0xFFu64).to_u8(),
+            ((i >> 16) & 0xFFu64).to_u8(),
+            ((i >> 8) & 0xFFu64).to_u8(),
+            (i & 0xFFu64).to_u8(),
+        ]
+        let salt: Hash32 = Hash32 { bytes: std.crypto.keccak256(seed_bytes) }
+        let acct: Hash32 = hash_account_id(1u32, "bench-acct-${i}")
+        leaves.push(LiabilityLeaf {
+            account_hash: acct,
+            salt,
+            balance: blood_u256.U256.from_u64((i + 1) * 10_000),
+        })
+    }
+    leaves
+}
+
+/// Benchmarks building a 1,000-depositor Maxwell Merkle Sum Tree.
+pub fn bench_build_tree_1000(mut b: std.perf.Bencher) -> u64 {
+    let leaves: Vec<LiabilityLeaf> = make_bench_leaves(1000)
+    let sink: u64 = 0
+    while b.step() {
+        let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves) catch {
+            _ => {
+                assert false
+                return 0
+            }
+        }
+        sink = sink.wrapping_add(tree.root_hash.bytes[0].to_u64())
+    }
+    sink.black_box()
+}
+
+/// Benchmarks generating 1,000 depositor inclusion proofs from a 1,000-leaf tree.
+pub fn bench_prove_1000(mut b: std.perf.Bencher) -> u64 {
+    let leaves: Vec<LiabilityLeaf> = make_bench_leaves(1000)
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves) catch {
+        _ => {
+            assert false
+            return 0
+        }
+    }
+    let sink: u64 = 0
+    while b.step() {
+        for i in 0..1000 {
+            let p: InclusionProof = tree.prove(i) catch {
+                _ => {
+                    assert false
+                    return 0
+                }
+            }
+            sink = sink.wrapping_add(p.steps.len())
+        }
+    }
+    sink.black_box()
+}
+
+/// Benchmarks verifying 1,000 depositor inclusion proofs against a `SolvencyCertificate`.
+pub fn bench_verify_1000(mut b: std.perf.Bencher) -> u64 {
+    let leaves: Vec<LiabilityLeaf> = make_bench_leaves(1000)
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves) catch {
+        _ => {
+            assert false
+            return 0
+        }
+    }
+    let cert: SolvencyCertificate = issue_certificate(1, tree, tree.total_liabilities) catch {
+        _ => {
+            assert false
+            return 0
+        }
+    }
+    let proofs: Vec<InclusionProof> = Vec.with_capacity<InclusionProof>(1000)
+    for i in 0..1000 {
+        let p: InclusionProof = tree.prove(i) catch {
+            _ => {
+                assert false
+                return 0
+            }
+        }
+        proofs.push(move p)
+    }
+    let sink: u64 = 0
+    while b.step() {
+        for i in 0..1000 {
+            if verify_depositor_against_certificate(proofs[i], cert) {
+                sink += 1
+            }
+        }
+    }
+    sink.black_box()
+}

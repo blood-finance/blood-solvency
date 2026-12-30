@@ -1,0 +1,147 @@
+namespace blood_solvency_wasm
+
+priv fn bytes_contains(buf: [u8], len: u64, needle: str) -> bool {
+    let n: [u8] = needle
+    if n.len() == 0 || n.len() > len {
+        return false
+    }
+    let limit: u64 = len - n.len() + 1
+    for i in 0..limit {
+        let matched: bool = true
+        for j in 0..n.len() {
+            if buf[i + j] != n[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+test "wasm_run_scenario_all_modes_json_and_truncation" {
+    let balances: [u64; 8] = [100_000, 250_000, 300_000, 150_000, 50_000, 75_000, 25_000, 50_000]
+    let out_buf: [u8; 4096] = [0u8; 4096]
+    let out_len: u32 = 0u32
+
+    // Mode 0: Honest solvent verification (1,150,000 reserves vs 1,000,000 liabilities)
+    let st0: u32 = solvency_run_scenario(balances, 1_150_000, 2, TAMPER_HONEST, mut out_buf, mut out_len)
+    assert st0 == STATUS_SOLVENT_VERIFIED
+    assert out_len > 100u32 && out_len.to_u64() < 4096
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status\":0")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status_name\":\"SOLVENT_VERIFIED\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"error\":null")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"proof_valid\":true")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"certificate_valid\":true")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"proof_steps\":[{\"sibling_hash\":")
+    assert bytes_contains(out_buf, out_len.to_u64(), "},{\"sibling_hash\":")
+
+    // Mode 1: Shave 1 unit -> PROOF_SUM_MISMATCH (2)
+    let st1: u32 = solvency_run_scenario(balances, 1_150_000, 2, TAMPER_SHAVE_1_UNIT, mut out_buf, mut out_len)
+    assert st1 == STATUS_PROOF_SUM_MISMATCH
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status_name\":\"PROOF_SUM_MISMATCH\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"error\":\"ProofSumMismatch\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"proof_valid\":false")
+
+    // Mode 2: Swap sibling -> PROOF_HASH_MISMATCH (1), and ONLY step 0 is flipped!
+    let b4: [u64; 4] = [100, 200, 300, 400]
+    let st2: u32 = solvency_run_scenario(b4, 1_000, 0, TAMPER_SWAP_SIBLING, mut out_buf, mut out_len)
+    assert st2 == STATUS_PROOF_HASH_MISMATCH
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status_name\":\"PROOF_HASH_MISMATCH\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"error\":\"ProofHashMismatch\"")
+    // For target_idx=0 on 4-leaf tree: step 0 flipped to is_left=true, step 1 stays is_left=false
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"sibling_sum\":\"200\",\"is_left\":true}")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"sibling_sum\":\"700\",\"is_left\":false}")
+
+    // Mode 3: Drop reserve -> RESERVE_SHORTFALL (3)
+    let st3: u32 = solvency_run_scenario(balances, 1_150_000, 2, TAMPER_DROP_RESERVE, mut out_buf, mut out_len)
+    assert st3 == STATUS_RESERVE_SHORTFALL
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status_name\":\"RESERVE_SHORTFALL\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"error\":\"ReserveShortfall\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"certificate_valid\":false")
+
+    // Mode 4: U256::MAX overflow -> OVERFLOW (4), and ONLY step 0 is injected with U256::MAX!
+    let st4: u32 = solvency_run_scenario(b4, 1_000, 0, TAMPER_OVERFLOW, mut out_buf, mut out_len)
+    assert st4 == STATUS_OVERFLOW
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status_name\":\"OVERFLOW\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"error\":\"BalanceOverflow\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"sibling_sum\":\"700\",\"is_left\":false}")
+
+    // Audit L-2: Never fabricate contradictory telemetry on degenerate 1-leaf / zero-liability inputs
+    let st_zero_drop: u32 = solvency_run_scenario([0], 0, 0, TAMPER_DROP_RESERVE, mut out_buf, mut out_len)
+    assert st_zero_drop == STATUS_SOLVENT_VERIFIED
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"certificate_valid\":true")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"proof_valid\":true")
+
+    let st_1leaf_ovf: u32 = solvency_run_scenario([500], 500, 0, TAMPER_OVERFLOW, mut out_buf, mut out_len)
+    assert st_1leaf_ovf == STATUS_SOLVENT_VERIFIED
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"proof_valid\":true")
+
+    let st_1leaf_zero_ovf: u32 = solvency_run_scenario([0], 0, 0, TAMPER_OVERFLOW, mut out_buf, mut out_len)
+    assert st_1leaf_zero_ovf == STATUS_SOLVENT_VERIFIED
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"proof_valid\":true")
+
+    // 1-leaf TAMPER_SWAP_SIBLING flips salt -> genuine PROOF_HASH_MISMATCH
+    let st_1leaf_swap: u32 = solvency_run_scenario([500], 500, 0, TAMPER_SWAP_SIBLING, mut out_buf, mut out_len)
+    assert st_1leaf_swap == STATUS_PROOF_HASH_MISMATCH
+
+    // Zero-balance depositor under TAMPER_SHAVE_1_UNIT and TAMPER_OVERFLOW
+    let st_z_shave: u32 = solvency_run_scenario([0, 100], 100, 0, TAMPER_SHAVE_1_UNIT, mut out_buf, mut out_len)
+    assert st_z_shave == STATUS_PROOF_SUM_MISMATCH
+    let st_z_ovf: u32 = solvency_run_scenario([0, 100], 100, 0, TAMPER_OVERFLOW, mut out_buf, mut out_len)
+    assert st_z_ovf == STATUS_OVERFLOW
+
+    // Invalid inputs -> INVALID_INPUT (5) with exact boundary checks
+    let st_empty: u32 = solvency_run_scenario([], 100, 0, TAMPER_HONEST, mut out_buf, mut out_len)
+    assert st_empty == STATUS_INVALID_INPUT
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"status_name\":\"INVALID_INPUT\"")
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"error\":\"EmptyTree\"")
+
+    let st_oob_exact: u32 = solvency_run_scenario(balances, 1_150_000, 8, TAMPER_HONEST, mut out_buf, mut out_len)
+    assert st_oob_exact == STATUS_INVALID_INPUT
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"error\":\"InvalidCommitment\"")
+
+    let st_bad_mode: u32 = solvency_run_scenario(balances, 1_150_000, 0, 5u32, mut out_buf, mut out_len)
+    assert st_bad_mode == STATUS_INVALID_INPUT
+    assert bytes_contains(out_buf, out_len.to_u64(), "\"error\":\"InvalidCommitment\"")
+
+    // Small output buffer truncates cleanly without trapping while reporting full `out_len`
+    let tiny: [u8; 8] = [0u8; 8]
+    let st_tiny: u32 = solvency_run_scenario(balances, 1_150_000, 0, TAMPER_HONEST, mut tiny, mut out_len)
+    assert st_tiny == STATUS_SOLVENT_VERIFIED
+    assert out_len > 100u32
+    assert tiny[0] == '{'
+}
+
+test "wasm_verify_wire_roundtrip" {
+    let leaves: [blood_solvency.LiabilityLeaf; 3] = [
+        blood_solvency.LiabilityLeaf.from_account(1u32, "a", blood_solvency.HASH32_ZERO, blood_u256.U256.from_u64(100)),
+        blood_solvency.LiabilityLeaf.from_account(1u32, "b", blood_solvency.HASH32_ZERO, blood_u256.U256.from_u64(200)),
+        blood_solvency.LiabilityLeaf.from_account(1u32, "c", blood_solvency.HASH32_ZERO, blood_u256.U256.from_u64(300)),
+    ]
+    let tree: blood_solvency.MerkleSumTree = blood_solvency.MerkleSumTree.build(1u32, leaves)?
+    let proof: blood_solvency.InclusionProof = tree.prove(1)?
+    let cert: blood_solvency.SolvencyCertificate = blood_solvency.issue_certificate(
+        1,
+        tree,
+        blood_u256.U256.from_u64(700),
+    )?
+
+    let p_wire: Vec<u8> = blood_solvency.encode_proof(proof)?
+    let c_wire: [u8; 192] = blood_solvency.encode_certificate(cert)
+    assert solvency_verify_wire(p_wire, c_wire) == STATUS_SOLVENT_VERIFIED
+
+    // Tamper proof balance byte in wire -> fails verification!
+    let bad_p: Vec<u8> = Vec.with_capacity<u8>(p_wire.len())
+    for i in 0..p_wire.len() {
+        bad_p.push(p_wire[i])
+    }
+    bad_p[119] = bad_p[119] ^ 0x01u8
+    assert solvency_verify_wire(bad_p, c_wire) == STATUS_PROOF_SUM_MISMATCH
+
+    // Corrupt wire frames fail cleanly with STATUS_INVALID_INPUT
+    assert solvency_verify_wire([0u8; 4], c_wire) == STATUS_INVALID_INPUT
+    assert solvency_verify_wire(p_wire, [0u8; 4]) == STATUS_INVALID_INPUT
+}

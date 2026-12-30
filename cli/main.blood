@@ -1,0 +1,345 @@
+namespace blood_solvency_cli
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    try {
+        std.sys.Stdio.write_out(buf)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-solvency: stdout write failed")
+        }
+    }
+}
+
+priv fn make_seed(v: u64) -> blood_solvency.Hash32 {
+    let raw: [u8; 8] = [
+        ((v >> 56) & 0xFFu64).to_u8(),
+        ((v >> 48) & 0xFFu64).to_u8(),
+        ((v >> 40) & 0xFFu64).to_u8(),
+        ((v >> 32) & 0xFFu64).to_u8(),
+        ((v >> 24) & 0xFFu64).to_u8(),
+        ((v >> 16) & 0xFFu64).to_u8(),
+        ((v >> 8) & 0xFFu64).to_u8(),
+        (v & 0xFFu64).to_u8(),
+    ]
+    blood_solvency.Hash32 { bytes: std.crypto.keccak256(raw) }
+}
+
+priv fn cmd_demo() -> u8 needs { std.sys.Stdio } {
+    write_line("=== blood-solvency demo (blood-ledger -> Maxwell Merkle Sum Tree -> Proof-of-Solvency) ===")
+    let l: blood_ledger.Ledger = blood_ledger.Ledger.new()
+    let ledger_id: u32 = 840u32
+    let asset_id: u32 = 840u32
+
+    // 1. Create debit-normal omnibus funding account (ID 1) + 8 depositor accounts (IDs 101..108)
+    try {
+        l.create_account(blood_ledger.Account.new(
+            blood_ledger.U128.from_u64(1),
+            ledger_id,
+            100u16,
+            blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS),
+            1,
+        ))?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("blood-solvency: failed to create omnibus account")
+            return 1u8
+        }
+    }
+
+    let deposits: [u64; 8] = [
+        1_250_000,
+        840_000,
+        2_500_000,
+        410_500,
+        3_125_000,
+        92_750,
+        681_750,
+        1_100_000,
+    ]
+    let ts: u64 = 10
+    for i in 0..8 {
+        let acct_id: blood_ledger.U128 = blood_ledger.U128.from_u64(101 + i)
+        try {
+            l.create_account(blood_ledger.Account.new(
+                acct_id,
+                ledger_id,
+                200u16,
+                blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+                ts,
+            ))?
+            ts += 1
+            l.post_transfer(blood_ledger.Transfer.new(
+                blood_ledger.U128.from_u64(1000 + i),
+                blood_ledger.U128.from_u64(1),
+                acct_id,
+                blood_ledger.U128.from_u64(deposits[i]),
+                ledger_id,
+                1u16,
+                ts,
+            ))?
+            ts += 1
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("blood-solvency: ledger setup failed")
+                return 1u8
+            }
+        }
+    }
+
+    let conservation: Vec<blood_ledger.LedgerConservation> = l.verify_invariants() catch {
+        _ => {
+            std.sys.Stdio.eprintln("blood-solvency: ledger conservation check failed")
+            return 1u8
+        }
+    }
+    write_line("[1/5] blood-ledger double-entry conservation VERIFIED (accounts=${l.account_count()}, transfers=${l.transfer_count()}, ledgers=${conservation.len()})")
+
+    // 2. Build Maxwell Merkle Sum Tree from live ledger snapshot
+    let salt_seed: blood_solvency.Hash32 = make_seed(0x5017_E4C7u64)
+    let tree: blood_solvency.MerkleSumTree = blood_solvency.build_tree_from_ledger(
+        asset_id,
+        ledger_id,
+        l,
+        salt_seed,
+    ) catch {
+        _ => {
+            std.sys.Stdio.eprintln("blood-solvency: tree build failed")
+            return 1u8
+        }
+    }
+    write_line("[2/5] Maxwell Merkle Sum Tree BUILT: leaves=${tree.leaf_count} depth=${tree.depth}")
+    write_line("      root_hash         = ${tree.root_hash.to_hex_prefixed()}")
+    write_line("      total_liabilities = ${tree.total_liabilities.to_dec()}")
+
+    // 3. Issue SolvencyCertificate against attested reserves (115% backed: 11,500,000 vs 10,000,000)
+    let reserves: blood_u256.U256 = blood_u256.U256.from_u64(11_500_000)
+    let cert: blood_solvency.SolvencyCertificate = blood_solvency.issue_certificate(
+        1,
+        tree,
+        reserves,
+    ) catch {
+        _ => {
+            std.sys.Stdio.eprintln("blood-solvency: certificate issuance failed")
+            return 1u8
+        }
+    }
+    write_line("[3/5] SolvencyCertificate ISSUED & VERIFIED:")
+    write_line("      total_reserves    = ${cert.total_reserves.to_dec()}")
+    write_line("      surplus           = ${cert.surplus.to_dec()}")
+    write_line("      reserve_ratio_bps = ${cert.reserve_ratio_bps} (115.00%)")
+    write_line("      cert_digest       = ${cert.cert_digest.to_hex_prefixed()}")
+
+    // 4. Verify all 8 depositor inclusion proofs
+    let verified_count: u64 = 0
+    for i in 0..tree.leaf_count {
+        let proof: blood_solvency.InclusionProof = tree.prove(i) catch {
+            _ => {
+                std.sys.Stdio.eprintln("blood-solvency: prove failed")
+                return 1u8
+            }
+        }
+        if !blood_solvency.verify_depositor_against_certificate(proof, cert) {
+            std.sys.Stdio.eprintln("blood-solvency: honest proof #${i} failed!")
+            return 1u8
+        }
+        verified_count += 1
+    }
+    write_line("[4/5] Depositor inclusion proofs VERIFIED: ${verified_count}/${tree.leaf_count} PASS")
+
+    // 5. Execute 3 live tamper attacks and prove every catch
+    write_line("[5/5] Executing 3 live fraud/tamper attacks:")
+    let target_proof: blood_solvency.InclusionProof = tree.prove(2) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-solvency: target prove failed (${e})")
+            return 1u8
+        }
+    }
+
+    // Attack A: Shave 1 unit off depositor #2 balance
+    let shaved_bal: blood_u256.U256 = blood_u256.saturating_sub(
+        target_proof.balance,
+        blood_u256.ONE,
+    )
+    let shaved_proof: blood_solvency.InclusionProof = blood_solvency.InclusionProof {
+        balance: shaved_bal,
+        steps: target_proof.steps.clone(),
+        ..target_proof
+    }
+    match try blood_solvency.verify_depositor_against_certificate_checked(shaved_proof, cert) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("ERROR: shaved balance attack was NOT caught!")
+            return 1u8
+        }
+        .Err(e) => write_line("      [CAUGHT] Attack A (shaved -1 unit balance) -> ${e}")
+    }
+
+    // Attack B: Swap sibling direction (`is_left_sibling`) on step 0
+    let bad_steps: Vec<blood_solvency.ProofStep> = Vec.with_capacity<blood_solvency.ProofStep>(target_proof.steps.len())
+    for i in 0..target_proof.steps.len() {
+        let s: blood_solvency.ProofStep = target_proof.steps[i]
+        if i == 0 {
+            bad_steps.push(blood_solvency.ProofStep {
+                sibling_hash: s.sibling_hash,
+                sibling_sum: s.sibling_sum,
+                is_left_sibling: !s.is_left_sibling,
+            })
+        } else {
+            bad_steps.push(s)
+        }
+    }
+    let swapped_proof: blood_solvency.InclusionProof = blood_solvency.InclusionProof {
+        steps: move bad_steps,
+        ..target_proof
+    }
+    match try blood_solvency.verify_depositor_against_certificate_checked(swapped_proof, cert) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("ERROR: swapped sibling attack was NOT caught!")
+            return 1u8
+        }
+        .Err(e) => write_line("      [CAUGHT] Attack B (swapped sibling direction) -> ${e}")
+    }
+
+    // Attack C: Reserve shortfall (reserves = liabilities - 1)
+    let short_reserves: blood_u256.U256 = blood_u256.saturating_sub(
+        tree.total_liabilities,
+        blood_u256.ONE,
+    )
+    match try blood_solvency.issue_certificate(2, tree, short_reserves) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("ERROR: reserve shortfall attack was NOT caught!")
+            return 1u8
+        }
+        .Err(e) => write_line("      [CAUGHT] Attack C (reserve shortfall -1 unit) -> ${e}")
+    }
+
+    write_line("=== ALL SOLVENCY CHECKS & TAMPER DETECTIONS PASSED ===")
+    0u8
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio } {
+    let n: u64 = 1000
+    let leaves: Vec<blood_solvency.LiabilityLeaf> = Vec.with_capacity<blood_solvency.LiabilityLeaf>(n)
+    for i in 0..n {
+        leaves.push(blood_solvency.LiabilityLeaf.from_account(
+            1u32,
+            "depositor-${i}",
+            make_seed(i + 1),
+            blood_u256.U256.from_u64((i + 1) * 10_000),
+        ))
+    }
+
+    // Warmup + timed 1,000-account tree build (median of 11 runs)
+    let build_samples: Vec<u64> = Vec.with_capacity<u64>(11)
+    let sink: u64 = 0
+    for _ in 0..11 {
+        let t0: u64 = std.perf.now_ns()
+        let tree: blood_solvency.MerkleSumTree = blood_solvency.MerkleSumTree.build(1u32, leaves) catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-solvency: bench build failed (${e})")
+                return 1u8
+            }
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        sink = sink.wrapping_add(tree.root_hash.bytes[0].to_u64())
+        build_samples.push(dt)
+    }
+    build_samples.sort()
+    let build_med_ns: u64 = build_samples[5]
+
+    let tree: blood_solvency.MerkleSumTree = blood_solvency.MerkleSumTree.build(1u32, leaves) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-solvency: bench tree build failed (${e})")
+            return 1u8
+        }
+    }
+    let cert: blood_solvency.SolvencyCertificate = blood_solvency.issue_certificate(
+        1,
+        tree,
+        tree.total_liabilities,
+    ) catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-solvency: bench cert issue failed (${e})")
+            return 1u8
+        }
+    }
+
+    // Pre-generate all 1,000 proofs while timing proof generation
+    let prove_samples: Vec<u64> = Vec.with_capacity<u64>(11)
+    let proofs: Vec<blood_solvency.InclusionProof> = Vec.with_capacity<blood_solvency.InclusionProof>(n)
+    for run in 0..11 {
+        let t0: u64 = std.perf.now_ns()
+        for i in 0..n {
+            let p: blood_solvency.InclusionProof = tree.prove(i) catch {
+                e => {
+                    std.sys.Stdio.eprintln("blood-solvency: bench prove failed (${e})")
+                    return 1u8
+                }
+            }
+            sink = sink.wrapping_add(p.steps.len())
+            if run == 0 {
+                proofs.push(move p)
+            }
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        prove_samples.push(dt)
+    }
+    prove_samples.sort()
+    let prove_med_ns: u64 = prove_samples[5]
+
+    // Timed 1,000 inclusion proof verifications against SolvencyCertificate
+    let verify_samples: Vec<u64> = Vec.with_capacity<u64>(11)
+    for _ in 0..11 {
+        let t0: u64 = std.perf.now_ns()
+        for i in 0..n {
+            if blood_solvency.verify_depositor_against_certificate(proofs[i], cert) {
+                sink += 1
+            }
+        }
+        let dt: u64 = std.perf.now_ns() - t0
+        verify_samples.push(dt)
+    }
+    verify_samples.sort()
+    let verify_med_ns: u64 = verify_samples[5]
+    let _bb = sink.black_box()
+
+    write_line("BENCH build_1000_accounts  ${build_med_ns} ns (${build_med_ns / 1000} us | ${build_med_ns / n} ns/leaf)")
+    write_line("BENCH prove_1000_accounts  ${prove_med_ns} ns (${prove_med_ns / 1000} us | ${prove_med_ns / n} ns/proof)")
+    write_line("BENCH verify_1000_accounts ${verify_med_ns} ns (${verify_med_ns / 1000} us | ${verify_med_ns / n} ns/proof)")
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 1 {
+        write_line("blood-solvency 0.1.0 — Pure-Blood Maxwell Merkle Sum Tree Proof-of-Solvency")
+        write_line("commands:")
+        write_line("  blood-solvency version")
+        write_line("  blood-solvency demo")
+        write_line("  blood-solvency bench")
+        return 0u8
+    }
+    let cmd: str = args[0]
+    if cmd == "version" {
+        write_line("blood-solvency 0.1.0 (Maxwell Merkle Sum Tree, core caps: [], cli caps: [.Stdio, .Env])")
+        return 0u8
+    }
+    if cmd == "demo" {
+        if args.len() > 1 {
+            std.sys.Stdio.eprintln("usage: blood-solvency demo")
+            return 2u8
+        }
+        return cmd_demo()
+    }
+    if cmd == "bench" {
+        if args.len() > 1 {
+            std.sys.Stdio.eprintln("usage: blood-solvency bench")
+            return 2u8
+        }
+        return cmd_bench()
+    }
+    std.sys.Stdio.eprintln("blood-solvency: unknown command '${cmd}'")
+    2u8
+}

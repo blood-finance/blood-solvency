@@ -1,0 +1,226 @@
+namespace blood_solvency
+
+// Zero-capability (`caps: []`) bridge from `blood_ledger` double-entry accounts into a
+// verified Maxwell Merkle Sum Tree (`MerkleSumTree`).
+
+@inline
+priv fn store_u32_be_arr21(mut out: [u8; 21], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_u64_be_arr21(mut out: [u8; 21], off: u64, v: u64) {
+    out[off] = ((v >> 56) & 0xFFu64).to_u8()
+    out[off + 1] = ((v >> 48) & 0xFFu64).to_u8()
+    out[off + 2] = ((v >> 40) & 0xFFu64).to_u8()
+    out[off + 3] = ((v >> 32) & 0xFFu64).to_u8()
+    out[off + 4] = ((v >> 24) & 0xFFu64).to_u8()
+    out[off + 5] = ((v >> 16) & 0xFFu64).to_u8()
+    out[off + 6] = ((v >> 8) & 0xFFu64).to_u8()
+    out[off + 7] = (v & 0xFFu64).to_u8()
+}
+
+@inline
+priv fn store_u32_be_arr57(mut out: [u8; 57], off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn store_u64_be_arr57(mut out: [u8; 57], off: u64, v: u64) {
+    out[off] = ((v >> 56) & 0xFFu64).to_u8()
+    out[off + 1] = ((v >> 48) & 0xFFu64).to_u8()
+    out[off + 2] = ((v >> 40) & 0xFFu64).to_u8()
+    out[off + 3] = ((v >> 32) & 0xFFu64).to_u8()
+    out[off + 4] = ((v >> 24) & 0xFFu64).to_u8()
+    out[off + 5] = ((v >> 16) & 0xFFu64).to_u8()
+    out[off + 6] = ((v >> 8) & 0xFFu64).to_u8()
+    out[off + 7] = (v & 0xFFu64).to_u8()
+}
+
+/// Derives a domain-separated canonical account commitment from a `blood_ledger.U128` account ID:
+/// `keccak256(DOMAIN_LEDGER_ACCOUNT || asset_id_be4 || account_id.hi_be8 || account_id.lo_be8)`.
+/// Uses dedicated `DOMAIN_LEDGER_ACCOUNT = 0x07` so it can never collide with string `DOMAIN_ACCOUNT = 0x02`.
+pub fn hash_ledger_account_id(asset_id: u32, account_id: blood_ledger.U128) -> Hash32 {
+    let preimage: [u8; 21] = [0u8; 21]
+    preimage[0] = DOMAIN_LEDGER_ACCOUNT
+    store_u32_be_arr21(mut preimage, 1, asset_id)
+    store_u64_be_arr21(mut preimage, 5, account_id.hi)
+    store_u64_be_arr21(mut preimage, 13, account_id.lo)
+    Hash32 { bytes: std.crypto.keccak256(preimage) }
+}
+
+/// Derives a deterministic, asset- and ledger-bound per-account blinding salt:
+/// `keccak256(DOMAIN_LEDGER_SALT || asset_id_be4 || ledger_id_be4 || salt_seed || account_id.hi_be8 || account_id.lo_be8)`.
+pub fn derive_ledger_salt(
+    asset_id: u32,
+    ledger_id: u32,
+    salt_seed: Hash32,
+    account_id: blood_ledger.U128,
+) -> Hash32 {
+    let preimage: [u8; 57] = [0u8; 57]
+    preimage[0] = DOMAIN_LEDGER_SALT
+    store_u32_be_arr57(mut preimage, 1, asset_id)
+    store_u32_be_arr57(mut preimage, 5, ledger_id)
+    for i in 0..32 {
+        preimage[9 + i] = salt_seed.bytes[i]
+    }
+    store_u64_be_arr57(mut preimage, 41, account_id.hi)
+    store_u64_be_arr57(mut preimage, 49, account_id.lo)
+    Hash32 { bytes: std.crypto.keccak256(preimage) }
+}
+
+/// Converts a `blood_ledger.U128` balance into an exact `blood_u256.U256`.
+@inline
+pub fn ledger_u128_to_u256(v: blood_ledger.U128) -> blood_u256.U256 {
+    blood_u256.U256.from_u128(v.hi, v.lo)
+}
+
+priv fn build_tree_from_ledger_accounts_filtered(
+    asset_id: u32,
+    ledger_id: u32,
+    accounts: [blood_ledger.Account],
+    salt_seed: Hash32,
+    filter_code: bool,
+    depositor_code: u16,
+) -> MerkleSumTree fails { Error } {
+    if asset_id == 0u32 {
+        fail Error.InvalidAssetId
+    }
+    let seen: Map<blood_ledger.U128, bool> = Map.new<blood_ledger.U128, bool>()
+    let leaf_by_id: Map<blood_ledger.U128, LiabilityLeaf> = Map.new<blood_ledger.U128, LiabilityLeaf>()
+    let sorted_ids: Vec<blood_ledger.U128> = Vec.new<blood_ledger.U128>()
+
+    for i in 0..accounts.len() {
+        let acct: blood_ledger.Account = accounts[i]
+        if acct.ledger != ledger_id {
+            continue
+        }
+        if seen.lookup(acct.id) is .Some(_) {
+            fail Error.DuplicateLeafIndex
+        }
+        seen.insert(acct.id, true)
+        if (acct.flags.bits & blood_ledger.ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS) != 0u16 {
+            continue
+        }
+        if filter_code && acct.code != depositor_code {
+            continue
+        }
+        if !acct.credits_pending.is_zero() || !acct.debits_pending.is_zero() {
+            fail Error.PendingBalancesPresent
+        }
+        let net: blood_ledger.U128 = blood_ledger.U128.checked_sub(
+            acct.credits_posted,
+            acct.debits_posted,
+        ) catch {
+            _ => fail Error.InvalidCommitment
+        }
+        if sorted_ids.len() >= MAX_LEAVES {
+            fail Error.TooManyLeaves
+        }
+        let bal_u256: blood_u256.U256 = ledger_u128_to_u256(net)
+        let acct_hash: Hash32 = hash_ledger_account_id(asset_id, acct.id)
+        let salt: Hash32 = derive_ledger_salt(asset_id, ledger_id, salt_seed, acct.id)
+        leaf_by_id.insert(acct.id, LiabilityLeaf {
+            account_hash: acct_hash,
+            salt,
+            balance: bal_u256,
+        })
+        sorted_ids.push(acct.id)
+    }
+
+    sorted_ids.sort()
+    let leaves: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(sorted_ids.len())
+    for i in 0..sorted_ids.len() {
+        if leaf_by_id.lookup(sorted_ids[i]) is .Some(leaf) {
+            leaves.push(leaf)
+        }
+    }
+
+    MerkleSumTree.build(asset_id, leaves)?
+}
+
+/// Builds a verified Maxwell Merkle Sum Tree directly from `blood_ledger.Account` snapshots
+/// belonging to `ledger_id`.
+///
+/// Accounting semantics:
+/// - Explicitly excludes debit-normal asset/omnibus accounts marked with
+///   `ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS`.
+/// - Rejects any matching depositor account with non-zero `credits_pending` or `debits_pending`
+///   with `Error.PendingBalancesPresent` so pending holds are never silently dropped.
+/// - Rejects any overdrawn credit-normal depositor account (`debits_posted > credits_posted`)
+///   with `Error.InvalidCommitment`.
+/// - Rejects duplicate `Account.id` entries on the same ledger with `Error.DuplicateLeafIndex`.
+/// - Enforces `<= MAX_LEAVES` during iteration (`Error.TooManyLeaves`) and sorts matching
+///   accounts deterministically by `Account.id` so caller slice order never changes `root_hash`.
+pub fn build_tree_from_ledger_accounts(
+    asset_id: u32,
+    ledger_id: u32,
+    accounts: [blood_ledger.Account],
+    salt_seed: Hash32,
+) -> MerkleSumTree fails { Error } {
+    build_tree_from_ledger_accounts_filtered(
+        asset_id,
+        ledger_id,
+        accounts,
+        salt_seed,
+        false,
+        0u16,
+    )?
+}
+
+/// Builds a verified Maxwell Merkle Sum Tree from `blood_ledger.Account` snapshots on `ledger_id`
+/// matching `depositor_code` (while still excluding debit-normal omnibus accounts and enforcing
+/// zero pending balances, non-overdrawn balances, duplicate rejection, and deterministic `Account.id` sort).
+pub fn build_tree_from_ledger_accounts_code(
+    asset_id: u32,
+    ledger_id: u32,
+    accounts: [blood_ledger.Account],
+    salt_seed: Hash32,
+    depositor_code: u16,
+) -> MerkleSumTree fails { Error } {
+    build_tree_from_ledger_accounts_filtered(
+        asset_id,
+        ledger_id,
+        accounts,
+        salt_seed,
+        true,
+        depositor_code,
+    )?
+}
+
+/// Convenience helper that snapshots a live `blood_ledger.Ledger` in deterministic `Account.id`
+/// order and builds its Maxwell Merkle Sum Tree for `ledger_id`.
+pub fn build_tree_from_ledger(
+    asset_id: u32,
+    ledger_id: u32,
+    ledger: blood_ledger.Ledger,
+    salt_seed: Hash32,
+) -> MerkleSumTree fails { Error } {
+    let snapshot: Vec<blood_ledger.Account> = ledger.snapshot_accounts()
+    build_tree_from_ledger_accounts(asset_id, ledger_id, snapshot, salt_seed)?
+}
+
+/// Convenience helper that snapshots a live `blood_ledger.Ledger` and builds its Maxwell Merkle
+/// Sum Tree for `ledger_id` restricted to accounts with `Account.code == depositor_code`.
+pub fn build_tree_from_ledger_code(
+    asset_id: u32,
+    ledger_id: u32,
+    ledger: blood_ledger.Ledger,
+    salt_seed: Hash32,
+    depositor_code: u16,
+) -> MerkleSumTree fails { Error } {
+    let snapshot: Vec<blood_ledger.Account> = ledger.snapshot_accounts()
+    build_tree_from_ledger_accounts_code(
+        asset_id,
+        ledger_id,
+        snapshot,
+        salt_seed,
+        depositor_code,
+    )?
+}

@@ -1,0 +1,1555 @@
+namespace blood_solvency
+
+priv fn make_salt(seed: u64) -> Hash32 {
+    let raw: [u8; 8] = [
+        ((seed >> 56) & 0xFFu64).to_u8(),
+        ((seed >> 48) & 0xFFu64).to_u8(),
+        ((seed >> 40) & 0xFFu64).to_u8(),
+        ((seed >> 32) & 0xFFu64).to_u8(),
+        ((seed >> 24) & 0xFFu64).to_u8(),
+        ((seed >> 16) & 0xFFu64).to_u8(),
+        ((seed >> 8) & 0xFFu64).to_u8(),
+        (seed & 0xFFu64).to_u8(),
+    ]
+    Hash32 { bytes: std.crypto.keccak256(raw) }
+}
+
+priv fn make_leaf(asset_id: u32, idx: u64, bal: u64) -> LiabilityLeaf {
+    LiabilityLeaf.from_account(
+        asset_id,
+        "acct-${idx}",
+        make_salt(idx + 1000),
+        blood_u256.U256.from_u64(bal),
+    )
+}
+
+priv fn assert_err<T>(res: Result<T, Error>, expected: Error) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+priv fn assert_unit_err(res: Result<(), Error>, expected: Error) {
+    match res {
+        .Ok(_) => assert false
+        .Err(e) => assert e == expected
+    }
+}
+
+// =============================================================================
+// 1. Core Hash32, Tree Shapes (1, 2, Odd 3/5/7, 64), and Error Guards
+// =============================================================================
+
+test "hash32_hex_slice_and_ct_eq" {
+    let h: Hash32 = hash_account_id(1u32, "alice@exchange.example")
+    let hex_plain: str = h.to_hex()
+    let hex_pref: str = h.to_hex_prefixed()
+    assert hex_plain.len() == 64
+    assert hex_pref.len() == 66
+    let h1: Hash32 = Hash32.from_hex(hex_plain)?
+    let h2: Hash32 = Hash32.from_hex(hex_pref)?
+    assert Hash32.ct_eq(h, h1)
+    assert Hash32.ct_eq(h, h2)
+    assert !Hash32.ct_eq(h, HASH32_ZERO)
+
+    // Cross-asset account hashes must differ
+    let h_other_asset: Hash32 = hash_account_id(2u32, "alice@exchange.example")
+    assert !Hash32.ct_eq(h, h_other_asset)
+
+    // Bad slice and bad hex rejected
+    assert_err(try Hash32.from_slice([1u8, 2u8, 3u8]), Error.InvalidWireFormat)
+    assert_err(try Hash32.from_hex("0x1234"), Error.InvalidWireFormat)
+    assert_err(
+        try Hash32.from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        Error.InvalidWireFormat,
+    )
+}
+
+test "single_leaf_tree_and_proof" {
+    let leaf: LiabilityLeaf = make_leaf(1u32, 0, 500_000)
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, [leaf.clone()])?
+    assert tree.leaf_count == 1
+    assert tree.depth == 0
+    assert tree.total_liabilities == blood_u256.U256.from_u64(500_000)
+    let expected_root: Hash32 = hash_leaf(1u32, leaf.account_hash, leaf.salt, leaf.balance)
+    assert Hash32.ct_eq(tree.root_hash, expected_root)
+
+    let proof: InclusionProof = tree.prove(0)?
+    assert proof.steps.len() == 0
+    assert verify_inclusion_proof(proof, tree.root_hash, tree.total_liabilities)
+
+    let cert: SolvencyCertificate = issue_certificate(1, tree, blood_u256.U256.from_u64(500_000))?
+    assert cert.surplus == blood_u256.ZERO
+    assert cert.reserve_ratio_bps == 10_000
+    assert verify_depositor_against_certificate(proof, cert)
+}
+
+test "two_leaf_tree_and_proofs" {
+    let leaves: [LiabilityLeaf; 2] = [
+        make_leaf(1u32, 0, 120_000),
+        make_leaf(1u32, 1, 380_000),
+    ]
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves)?
+    assert tree.depth == 1
+    assert tree.total_liabilities == blood_u256.U256.from_u64(500_000)
+
+    let p0: InclusionProof = tree.prove(0)?
+    let p1: InclusionProof = tree.prove(1)?
+    assert p0.steps.len() == 1
+    assert !p0.steps[0].is_left_sibling
+    assert p1.steps[0].is_left_sibling
+    assert verify_inclusion_proof(p0, tree.root_hash, tree.total_liabilities)
+    assert verify_inclusion_proof(p1, tree.root_hash, tree.total_liabilities)
+}
+
+test "odd_3_5_7_leaf_trees_no_double_count" {
+    let sizes: [u64; 3] = [3, 5, 7]
+    for s_idx in 0..3 {
+        let n: u64 = sizes[s_idx]
+        let leaves: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(n)
+        let exact_sum: u64 = 0
+        for i in 0..n {
+            let bal: u64 = (i + 1) * 10_000 + 777
+            exact_sum += bal
+            leaves.push(make_leaf(42u32, i, bal))
+        }
+        let tree: MerkleSumTree = MerkleSumTree.build(42u32, leaves)?
+        // Empty-pad MUST have zero sum — rightmost leaf must NEVER be duplicated/double-counted!
+        assert tree.total_liabilities == blood_u256.U256.from_u64(exact_sum)
+        let cert: SolvencyCertificate = issue_certificate(
+            10 + s_idx,
+            tree,
+            blood_u256.U256.from_u64(exact_sum + 5_000),
+        )?
+        for i in 0..n {
+            let p: InclusionProof = tree.prove(i)?
+            assert verify_depositor_against_certificate(p, cert)
+        }
+        // Verify rightmost leaf's level-0 sibling is the canonical zero-sum empty-pad node!
+        let last_proof: InclusionProof = tree.prove(n - 1)?
+        assert last_proof.steps[0].sibling_sum == blood_u256.ZERO
+        assert !last_proof.steps[0].is_left_sibling
+        assert Hash32.ct_eq(last_proof.steps[0].sibling_hash, hash_empty_pad(42u32, 0u32))
+    }
+}
+
+test "64_leaf_tree_all_depositors_verify" {
+    let leaves: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(64)
+    let sum: u64 = 0
+    for i in 0..64 {
+        let bal: u64 = (i + 1) * 1_234_567
+        sum += bal
+        leaves.push(make_leaf(7u32, i, bal))
+    }
+    let tree: MerkleSumTree = MerkleSumTree.build(7u32, leaves)?
+    assert tree.depth == 6
+    assert tree.total_liabilities == blood_u256.U256.from_u64(sum)
+
+    let cert: SolvencyCertificate = issue_certificate(
+        99,
+        tree,
+        blood_u256.U256.from_u64(sum + 10_000_000),
+    )?
+    assert verify_certificate(cert)
+    for i in 0..64 {
+        let proof: InclusionProof = tree.prove(i)?
+        assert proof.steps.len() == 6
+        assert verify_depositor_against_certificate(proof, cert)
+    }
+}
+
+test "empty_tree_invalid_asset_and_out_of_bounds_guards" {
+    let empty: Vec<LiabilityLeaf> = Vec.new<LiabilityLeaf>()
+    assert_err(try MerkleSumTree.build(1u32, empty), Error.EmptyTree)
+    assert_err(try MerkleSumTree.build(0u32, [make_leaf(1u32, 0, 10)]), Error.InvalidAssetId)
+
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, [make_leaf(1u32, 0, 10)])?
+    assert_err(try tree.prove(1), Error.InvalidCommitment)
+    assert_err(try tree.leaf_at(1), Error.InvalidCommitment)
+}
+
+// =============================================================================
+// 2. Split-Account Blinding & Batch Verification (`DuplicateLeafIndex`)
+// =============================================================================
+
+test "split_liability_blinding_and_batch_verification" {
+    let master_salt: Hash32 = make_salt(7777)
+    let whale_balance: blood_u256.U256 = blood_u256.U256.from_u64(1_000_000_003)
+    let split_leaves: Vec<LiabilityLeaf> = split_liability(
+        1u32,
+        "whale-custody-01",
+        master_salt,
+        whale_balance,
+        5,
+    )?
+    assert split_leaves.len() == 5
+
+    // Verify exact sum conservation and distinct blinded salts
+    let acc: blood_u256.U256 = blood_u256.ZERO
+    for i in 0..5 {
+        acc = blood_u256.checked_add(acc, split_leaves[i].balance)?
+        if i > 0 {
+            assert !Hash32.ct_eq(split_leaves[i].salt, split_leaves[i - 1].salt)
+        }
+    }
+    assert acc == whale_balance
+
+    // Mix split whale leaves with regular depositors inside one tree
+    let all_leaves: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(8)
+    all_leaves.push(make_leaf(1u32, 10, 50_000))
+    for i in 0..5 {
+        all_leaves.push(split_leaves[i].clone())
+    }
+    all_leaves.push(make_leaf(1u32, 11, 75_000))
+    all_leaves.push(make_leaf(1u32, 12, 25_000))
+
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, all_leaves)?
+    let whale_proofs: Vec<InclusionProof> = Vec.with_capacity<InclusionProof>(5)
+    for i in 0..5 {
+        let p: InclusionProof = tree.prove(i + 1)?
+        whale_proofs.push(move p)
+    }
+
+    let verified_whale_sum: blood_u256.U256 = verify_batch_inclusion_proofs(
+        whale_proofs,
+        tree.root_hash,
+        tree.total_liabilities,
+    )?
+    assert verified_whale_sum == whale_balance
+
+    // Submitting the same leaf index twice MUST fail with DuplicateLeafIndex
+    let dup_proofs: Vec<InclusionProof> = Vec.with_capacity<InclusionProof>(2)
+    dup_proofs.push(tree.prove(1)?)
+    dup_proofs.push(tree.prove(1)?)
+    assert_err(
+        try verify_batch_inclusion_proofs(dup_proofs, tree.root_hash, tree.total_liabilities),
+        Error.DuplicateLeafIndex,
+    )
+}
+
+// =============================================================================
+// 3. Live `blood-ledger` Double-Entry Integration Bridge
+// =============================================================================
+
+test "blood_ledger_live_end_to_end_bridge" {
+    let l: blood_ledger.Ledger = blood_ledger.Ledger.new()
+    let ledger_id: u32 = 840u32 // USD minor units
+    let asset_id: u32 = 840u32
+
+    // Account 1: Omnibus/Treasury asset funding account (debit-normal)
+    l.create_account(blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1),
+        ledger_id,
+        100u16,
+        blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS),
+        1,
+    ))?
+
+    // Accounts 101..108: 8 depositor liability accounts (credit-normal)
+    let deposits: [u64; 8] = [100_000, 250_000, 420_000, 88_500, 1_500_000, 64_250, 310_000, 17_250]
+    let ts: u64 = 10
+    let total_deposited: u64 = 0
+    for i in 0..8 {
+        let acct_id: blood_ledger.U128 = blood_ledger.U128.from_u64(101 + i)
+        l.create_account(blood_ledger.Account.new(
+            acct_id,
+            ledger_id,
+            200u16,
+            blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+            ts,
+        ))?
+        ts += 1
+        l.post_transfer(blood_ledger.Transfer.new(
+            blood_ledger.U128.from_u64(1000 + i),
+            blood_ledger.U128.from_u64(1),
+            acct_id,
+            blood_ledger.U128.from_u64(deposits[i]),
+            ledger_id,
+            1u16,
+            ts,
+        ))?
+        ts += 1
+        total_deposited += deposits[i]
+    }
+
+    // Account 105 withdraws 100,000 -> net liability drops by 100,000
+    l.post_transfer(blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(2000),
+        blood_ledger.U128.from_u64(105),
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(100_000),
+        ledger_id,
+        2u16,
+        ts,
+    ))?
+    total_deposited -= 100_000
+
+    // Verify blood_ledger double-entry conservation invariants first!
+    let conservation: Vec<blood_ledger.LedgerConservation> = l.verify_invariants()?
+    assert conservation.len() == 1
+    assert conservation[0].total_debits_posted == conservation[0].total_credits_posted
+
+    // Build Maxwell Merkle Sum Tree directly from live blood_ledger
+    let salt_seed: Hash32 = make_salt(999_001)
+    let tree: MerkleSumTree = build_tree_from_ledger(asset_id, ledger_id, l, salt_seed)?
+    // Omnibus account 1 is debit-normal so only the 8 depositors appear as liability leaves!
+    assert tree.leaf_count == 8
+    assert tree.total_liabilities == blood_u256.U256.from_u64(total_deposited)
+
+    let reserves: blood_u256.U256 = blood_u256.U256.from_u64(total_deposited + 250_000)
+    let cert: SolvencyCertificate = issue_certificate(42, tree, reserves)?
+    assert verify_certificate(cert)
+    for i in 0..8 {
+        let proof: InclusionProof = tree.prove(i)?
+        assert verify_depositor_against_certificate(proof, cert)
+    }
+
+    // Duplicate account ID in raw snapshot slice must fail with DuplicateLeafIndex
+    let snap: Vec<blood_ledger.Account> = l.snapshot_accounts()
+    let dup_snap: Vec<blood_ledger.Account> = Vec.with_capacity<blood_ledger.Account>(2)
+    dup_snap.push(snap[1])
+    dup_snap.push(snap[1])
+    assert_err(
+        try build_tree_from_ledger_accounts(asset_id, ledger_id, dup_snap, salt_seed),
+        Error.DuplicateLeafIndex,
+    )
+}
+
+// =============================================================================
+// 4. Binary Wire Roundtrip & Malformed Frame Rejection
+// =============================================================================
+
+test "wire_roundtrip_and_corrupt_frame_rejection" {
+    let leaves: [LiabilityLeaf; 5] = [
+        make_leaf(1u32, 0, 10_000),
+        make_leaf(1u32, 1, 20_000),
+        make_leaf(1u32, 2, 30_000),
+        make_leaf(1u32, 3, 40_000),
+        make_leaf(1u32, 4, 50_000),
+    ]
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves)?
+    let proof: InclusionProof = tree.prove(3)?
+    let cert: SolvencyCertificate = issue_certificate(7, tree, blood_u256.U256.from_u64(180_000))?
+
+    let p_bytes: Vec<u8> = encode_proof(proof)?
+    let p_dec: InclusionProof = decode_proof(p_bytes)?
+    assert p_dec == proof
+    assert verify_depositor_against_certificate(p_dec, cert)
+
+    let c_bytes: [u8; 192] = encode_certificate(cert)
+    let c_dec: SolvencyCertificate = decode_certificate(c_bytes)?
+    assert c_dec == cert
+    assert verify_certificate(c_dec)
+
+    // Truncated proof rejected
+    assert_err(try decode_proof(p_bytes[0..(p_bytes.len() - 1)]), Error.InvalidWireFormat)
+
+    // Trailing garbage byte rejected
+    let p_trailing: Vec<u8> = Vec.with_capacity<u8>(p_bytes.len() + 1)
+    for i in 0..p_bytes.len() {
+        p_trailing.push(p_bytes[i])
+    }
+    p_trailing.push(0x00u8)
+    assert_err(try decode_proof(p_trailing), Error.InvalidWireFormat)
+
+    // Bad magic rejected
+    let p_bad_magic: Vec<u8> = Vec.with_capacity<u8>(p_bytes.len())
+    for i in 0..p_bytes.len() {
+        p_bad_magic.push(p_bytes[i])
+    }
+    p_bad_magic[0] = 0xFFu8
+    assert_err(try decode_proof(p_bad_magic), Error.InvalidWireFormat)
+
+    // Non-boolean `is_left_sibling` byte (0x02) rejected
+    let p_bad_flag: Vec<u8> = Vec.with_capacity<u8>(p_bytes.len())
+    for i in 0..p_bytes.len() {
+        p_bad_flag.push(p_bytes[i])
+    }
+    p_bad_flag[PROOF_WIRE_HEADER_LEN + 64] = 2u8
+    assert_err(try decode_proof(p_bad_flag), Error.InvalidWireFormat)
+
+    // Corrupt certificate length and magic rejected
+    assert_err(try decode_certificate(c_bytes[0..191]), Error.InvalidWireFormat)
+    let c_bad: [u8; 192] = c_bytes
+    c_bad[3] = 0x02u8
+    assert_err(try decode_certificate(c_bad), Error.InvalidWireFormat)
+}
+
+// =============================================================================
+// 5. All 7 Fraud & Tamper Attack Vectors
+// =============================================================================
+
+test "attack_1_dropped_depositor_caught" {
+    let full_leaves: [LiabilityLeaf; 4] = [
+        make_leaf(1u32, 0, 100_000),
+        make_leaf(1u32, 1, 200_000),
+        make_leaf(1u32, 2, 300_000),
+        make_leaf(1u32, 3, 400_000),
+    ]
+    let honest_tree: MerkleSumTree = MerkleSumTree.build(1u32, full_leaves)?
+    let honest_proof_3: InclusionProof = honest_tree.prove(3)?
+
+    // Fraudulent custodian drops depositor #3 to hide 400,000 in liabilities!
+    let fraud_leaves: [LiabilityLeaf; 3] = [
+        full_leaves[0],
+        full_leaves[1],
+        full_leaves[2],
+    ]
+    let fraud_tree: MerkleSumTree = MerkleSumTree.build(1u32, fraud_leaves)?
+    let fraud_cert: SolvencyCertificate = issue_certificate(
+        1,
+        fraud_tree,
+        blood_u256.U256.from_u64(600_000),
+    )?
+
+    // Dropped depositor's proof cannot verify against the fraudulent tree/certificate!
+    assert !verify_depositor_against_certificate(honest_proof_3, fraud_cert)
+    assert !verify_inclusion_proof(honest_proof_3, fraud_tree.root_hash, fraud_tree.total_liabilities)
+}
+
+test "attack_2_shaved_one_unit_caught" {
+    let leaves: [LiabilityLeaf; 4] = [
+        make_leaf(1u32, 0, 100_000),
+        make_leaf(1u32, 1, 200_000),
+        make_leaf(1u32, 2, 300_000),
+        make_leaf(1u32, 3, 400_000),
+    ]
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves)?
+    let proof: InclusionProof = tree.prove(2)?
+
+    // Shave just 1 atomic unit off depositor #2's balance
+    let tampered: InclusionProof = InclusionProof {
+        balance: blood_u256.U256.from_u64(299_999),
+        ..proof
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(tampered, tree.root_hash, tree.total_liabilities),
+        Error.ProofSumMismatch,
+    )
+}
+
+test "attack_3_swapped_sibling_direction_caught" {
+    let leaves: [LiabilityLeaf; 4] = [
+        make_leaf(1u32, 0, 100_000),
+        make_leaf(1u32, 1, 200_000),
+        make_leaf(1u32, 2, 300_000),
+        make_leaf(1u32, 3, 400_000),
+    ]
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves)?
+    let proof: InclusionProof = tree.prove(1)?
+
+    // Flip `is_left_sibling` on step 0 — sum still matches, hash MUST fail!
+    let bad_steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(proof.steps.len())
+    for i in 0..proof.steps.len() {
+        let s: ProofStep = proof.steps[i]
+        if i == 0 {
+            bad_steps.push(ProofStep {
+                sibling_hash: s.sibling_hash,
+                sibling_sum: s.sibling_sum,
+                is_left_sibling: !s.is_left_sibling,
+            })
+        } else {
+            bad_steps.push(s)
+        }
+    }
+    let tampered: InclusionProof = InclusionProof {
+        steps: move bad_steps,
+        ..proof
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(tampered, tree.root_hash, tree.total_liabilities),
+        Error.ProofHashMismatch,
+    )
+}
+
+test "attack_4_inflated_sibling_sum_caught" {
+    let leaves: [LiabilityLeaf; 4] = [
+        make_leaf(1u32, 0, 100_000),
+        make_leaf(1u32, 1, 200_000),
+        make_leaf(1u32, 2, 300_000),
+        make_leaf(1u32, 3, 400_000),
+    ]
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves)?
+    let proof: InclusionProof = tree.prove(0)?
+
+    let bad_steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(proof.steps.len())
+    for i in 0..proof.steps.len() {
+        let s: ProofStep = proof.steps[i]
+        if i == 0 {
+            bad_steps.push(ProofStep {
+                sibling_hash: s.sibling_hash,
+                sibling_sum: blood_u256.U256.from_u64(200_001),
+                is_left_sibling: s.is_left_sibling,
+            })
+        } else {
+            bad_steps.push(s)
+        }
+    }
+    let tampered: InclusionProof = InclusionProof {
+        steps: move bad_steps,
+        ..proof
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(tampered, tree.root_hash, tree.total_liabilities),
+        Error.ProofSumMismatch,
+    )
+}
+
+test "attack_5_second_preimage_leaf_as_internal_and_cross_asset" {
+    let l0: LiabilityLeaf = make_leaf(1u32, 0, 100)
+    let l1: LiabilityLeaf = make_leaf(1u32, 1, 200)
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, [l0.clone(), l1.clone()])?
+
+    // Attempt to forge a 1-leaf tree whose leaf preimage collides with the 2-leaf internal root
+    // Because DOMAIN_LEAF (0x00) != DOMAIN_INTERNAL (0x01) AND preimage lengths differ (101 vs 133),
+    // the hashes can never collide.
+    let h0: Hash32 = hash_leaf(1u32, l0.account_hash, l0.salt, l0.balance)
+    let h1: Hash32 = hash_leaf(1u32, l1.account_hash, l1.salt, l1.balance)
+    let fake_leaf_as_root: Hash32 = hash_leaf(1u32, h0, h1, tree.total_liabilities)
+    assert !Hash32.ct_eq(fake_leaf_as_root, tree.root_hash)
+
+    let forged_single: InclusionProof = InclusionProof {
+        asset_id: 1u32,
+        leaf_index: 0,
+        leaf_count: 1,
+        account_hash: h0,
+        salt: h1,
+        balance: tree.total_liabilities,
+        steps: Vec.new<ProofStep>(),
+        claimed_root_hash: tree.root_hash,
+        claimed_total_liabilities: tree.total_liabilities,
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(forged_single, tree.root_hash, tree.total_liabilities),
+        Error.ProofHashMismatch,
+    )
+
+    // Cross-asset replay: proof for asset 1 MUST fail against asset 2 certificate
+    let proof_a1: InclusionProof = tree.prove(0)?
+    let tree_a2: MerkleSumTree = MerkleSumTree.build(
+        2u32,
+        [make_leaf(2u32, 0, 100), make_leaf(2u32, 1, 200)],
+    )?
+    let cert_a2: SolvencyCertificate = issue_certificate(
+        1,
+        tree_a2,
+        blood_u256.U256.from_u64(300),
+    )?
+    assert_unit_err(
+        try verify_depositor_against_certificate_checked(proof_a1, cert_a2),
+        Error.InvalidAssetId,
+    )
+}
+
+test "attack_6_u256_max_overflow_in_build_and_verify" {
+    // Building a tree whose leaves wrap 2^256 MUST fail with BalanceOverflow!
+    let overflow_leaves: [LiabilityLeaf; 2] = [
+        LiabilityLeaf.from_account(1u32, "a", make_salt(1), blood_u256.MAX),
+        LiabilityLeaf.from_account(1u32, "b", make_salt(2), blood_u256.ONE),
+    ]
+    assert_err(try MerkleSumTree.build(1u32, overflow_leaves), Error.BalanceOverflow)
+
+    // Submitting a forged proof whose sibling_sum triggers U256 wrap-around MUST fail with BalanceOverflow!
+    let honest_tree: MerkleSumTree = MerkleSumTree.build(
+        1u32,
+        [make_leaf(1u32, 0, 500), make_leaf(1u32, 1, 500)],
+    )?
+    let proof: InclusionProof = honest_tree.prove(0)?
+    let evil_steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(1)
+    evil_steps.push(ProofStep {
+        sibling_hash: proof.steps[0].sibling_hash,
+        sibling_sum: blood_u256.MAX,
+        is_left_sibling: false,
+    })
+    let overflow_proof: InclusionProof = InclusionProof {
+        steps: move evil_steps,
+        ..proof
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(
+            overflow_proof,
+            honest_tree.root_hash,
+            honest_tree.total_liabilities,
+        ),
+        Error.BalanceOverflow,
+    )
+}
+
+test "attack_7_reserve_shortfall_and_tampered_certificate" {
+    let leaves: [LiabilityLeaf; 2] = [
+        make_leaf(1u32, 0, 600_000),
+        make_leaf(1u32, 1, 400_000),
+    ]
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves)?
+
+    // 1 unit short of full backing MUST fail with ReserveShortfall
+    assert_err(
+        try issue_certificate(1, tree, blood_u256.U256.from_u64(999_999)),
+        Error.ReserveShortfall,
+    )
+
+    // Tampered surplus, tampered ratio, tampered digest all caught
+    let cert: SolvencyCertificate = issue_certificate(
+        1,
+        tree,
+        blood_u256.U256.from_u64(1_150_000),
+    )?
+    assert cert.reserve_ratio_bps == 11_500
+
+    let bad_surplus: SolvencyCertificate = SolvencyCertificate {
+        surplus: blood_u256.U256.from_u64(999_999),
+        ..cert
+    }
+    assert_unit_err(try verify_certificate_checked(bad_surplus), Error.InvalidCommitment)
+
+    let bad_ratio: SolvencyCertificate = SolvencyCertificate {
+        reserve_ratio_bps: 12_000,
+        ..cert
+    }
+    assert_unit_err(try verify_certificate_checked(bad_ratio), Error.InvalidCommitment)
+
+    let bad_digest: SolvencyCertificate = SolvencyCertificate {
+        cert_digest: HASH32_ZERO,
+        ..cert
+    }
+    assert_unit_err(try verify_certificate_checked(bad_digest), Error.InvalidCommitment)
+
+    // Forged certificate claiming reserves < liabilities fails ReserveShortfall
+    let insolvent_cert: SolvencyCertificate = SolvencyCertificate {
+        total_reserves: blood_u256.U256.from_u64(500_000),
+        ..cert
+    }
+    assert_unit_err(try verify_certificate_checked(insolvent_cert), Error.ReserveShortfall)
+}
+
+test "reserve_ratio_bps_edge_cases" {
+    // Zero liabilities -> 10,000 bps (100.00%)
+    assert compute_reserve_ratio_bps(blood_u256.ZERO, blood_u256.ZERO) == 10_000
+    assert compute_reserve_ratio_bps(blood_u256.U256.from_u64(100), blood_u256.ZERO) == 10_000
+    // Exact 100%, 125%, 50%
+    assert compute_reserve_ratio_bps(
+        blood_u256.U256.from_u64(1_000),
+        blood_u256.U256.from_u64(1_000),
+    ) == 10_000
+    assert compute_reserve_ratio_bps(
+        blood_u256.U256.from_u64(1_250),
+        blood_u256.U256.from_u64(1_000),
+    ) == 12_500
+    assert compute_reserve_ratio_bps(
+        blood_u256.U256.from_u64(500),
+        blood_u256.U256.from_u64(1_000),
+    ) == 5_000
+    // Extreme 256-bit ratio saturates cleanly at std.u64.MAX without overflowing
+    assert compute_reserve_ratio_bps(blood_u256.MAX, blood_u256.ONE) == std.u64.MAX
+}
+
+// =============================================================================
+// 6. Seeded Fuzz Targets (`blood test --fuzz 5s`)
+// =============================================================================
+
+test "fuzz_random_trees_honest_and_tampered" (seed: u64, mut t: std.Tape) {
+    let n: u64 = 1 + t.pick(64)
+    let asset_id: u32 = (1 + t.pick(1000)).to_u32()
+    let leaves: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(n)
+    let expected_sum: blood_u256.U256 = blood_u256.ZERO
+    for i in 0..n {
+        let bal_u64: u64 = t.pick(1_000_000_000)
+        let bal: blood_u256.U256 = blood_u256.U256.from_u64(bal_u64)
+        expected_sum = blood_u256.checked_add(expected_sum, bal)?
+        leaves.push(LiabilityLeaf.from_account(
+            asset_id,
+            "fuzz-${seed}-${i}",
+            make_salt(seed ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)),
+            bal,
+        ))
+    }
+
+    let tree: MerkleSumTree = MerkleSumTree.build(asset_id, leaves)?
+    assert tree.leaf_count == n
+    assert tree.total_liabilities == expected_sum
+
+    let surplus_u64: u64 = t.pick(1_000_000)
+    let reserves: blood_u256.U256 = blood_u256.checked_add(
+        expected_sum,
+        blood_u256.U256.from_u64(surplus_u64),
+    )?
+    let cert: SolvencyCertificate = issue_certificate(seed, tree, reserves)?
+    assert verify_certificate(cert)
+
+    // Pick a random depositor and verify honest proof + reject 1-unit shave & 1-bit tamper
+    let target: u64 = t.pick(n)
+    let proof: InclusionProof = tree.prove(target)?
+    assert verify_depositor_against_certificate(proof, cert)
+
+    // Tamper A: +/- 1 unit balance MUST fail ProofSumMismatch
+    let altered_bal: blood_u256.U256 = if proof.balance.is_zero() {
+        blood_u256.ONE
+    } else {
+        blood_u256.checked_sub(proof.balance, blood_u256.ONE)?
+    }
+    let shaved: InclusionProof = InclusionProof {
+        balance: altered_bal,
+        steps: proof.steps.clone(),
+        ..proof
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(shaved, tree.root_hash, tree.total_liabilities),
+        Error.ProofSumMismatch,
+    )
+
+    // Tamper B: 1-bit salt flip MUST fail ProofHashMismatch
+    let bad_salt_bytes: [u8; 32] = proof.salt.bytes
+    let flip_pos: u64 = t.pick(32)
+    bad_salt_bytes[flip_pos] = bad_salt_bytes[flip_pos] ^ 0x01u8
+    let flipped: InclusionProof = InclusionProof {
+        salt: Hash32 { bytes: bad_salt_bytes },
+        steps: proof.steps.clone(),
+        ..proof
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(flipped, tree.root_hash, tree.total_liabilities),
+        Error.ProofHashMismatch,
+    )
+
+    // Tamper C: if depth > 0, swapping is_left_sibling on a random step MUST fail ProofHashMismatch
+    if proof.steps.len() > 0 {
+        let step_pick: u64 = t.pick(proof.steps.len())
+        let bad_steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(proof.steps.len())
+        for i in 0..proof.steps.len() {
+            let s: ProofStep = proof.steps[i]
+            if i == step_pick {
+                bad_steps.push(ProofStep {
+                    sibling_hash: s.sibling_hash,
+                    sibling_sum: s.sibling_sum,
+                    is_left_sibling: !s.is_left_sibling,
+                })
+            } else {
+                bad_steps.push(s)
+            }
+        }
+        let swapped: InclusionProof = InclusionProof {
+            steps: move bad_steps,
+            ..proof
+        }
+        assert_unit_err(
+            try verify_inclusion_proof_checked(swapped, tree.root_hash, tree.total_liabilities),
+            Error.ProofHashMismatch,
+        )
+    }
+}
+
+test "fuzz_wire_decoder_and_roundtrip" (seed: u64, mut t: std.Tape) {
+    // 1. Arbitrary random bytes fed to decoders must NEVER panic/trap
+    let raw_len: u64 = t.pick(320)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(raw_len)
+    for _ in 0..raw_len {
+        raw.push(t.pick(256).to_u8())
+    }
+    let _p_res = try decode_proof(raw)
+    let _c_res = try decode_certificate(raw)
+
+    // 2. Roundtrip valid proof & cert, then flip 1 bit — must fail decode OR verification!
+    let n: u64 = 1 + t.pick(16)
+    let leaves: Vec<LiabilityLeaf> = Vec.with_capacity<LiabilityLeaf>(n)
+    for i in 0..n {
+        leaves.push(make_leaf(1u32, seed.wrapping_add(i), 1000 + t.pick(100_000)))
+    }
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves)?
+    let target: u64 = t.pick(n)
+    let proof: InclusionProof = tree.prove(target)?
+    let cert: SolvencyCertificate = issue_certificate(seed, tree, tree.total_liabilities)?
+
+    let p_wire: Vec<u8> = encode_proof(proof)?
+    let p_rt: InclusionProof = decode_proof(p_wire)?
+    assert p_rt == proof
+
+    let p_mut: Vec<u8> = Vec.with_capacity<u8>(p_wire.len())
+    for i in 0..p_wire.len() {
+        p_mut.push(p_wire[i])
+    }
+    let pos: u64 = t.pick(p_mut.len())
+    p_mut[pos] = p_mut[pos] ^ (1u8 << t.pick(8).to_u8())
+    match try decode_proof(p_mut) {
+        .Err(_) => {}
+        .Ok(corrupted) => {
+            assert !verify_depositor_against_certificate(corrupted, cert)
+        }
+    }
+
+    let c_wire: [u8; 192] = encode_certificate(cert)
+    let c_rt: SolvencyCertificate = decode_certificate(c_wire)?
+    assert c_rt == cert
+
+    let c_mut: [u8; 192] = c_wire
+    let c_pos: u64 = t.pick(192)
+    c_mut[c_pos] = c_mut[c_pos] ^ (1u8 << t.pick(8).to_u8())
+    match try decode_certificate(c_mut) {
+        .Err(_) => {}
+        .Ok(corrupted_cert) => {
+            assert !verify_certificate(corrupted_cert)
+        }
+    }
+}
+
+// =============================================================================
+// 7. Security Audit Regression Tests (H-1, H-2, M-1, M-2, M-3, L-1, L-3) &
+//    Boundary / High-Byte Serialization Verification
+// =============================================================================
+
+priv fn put_u32_be(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 3] = (v & 0xFFu32).to_u8()
+}
+
+priv fn put_u64_be(mut buf: Vec<u8>, off: u64, v: u64) {
+    buf[off] = ((v >> 56) & 0xFFu64).to_u8()
+    buf[off + 1] = ((v >> 48) & 0xFFu64).to_u8()
+    buf[off + 2] = ((v >> 40) & 0xFFu64).to_u8()
+    buf[off + 3] = ((v >> 32) & 0xFFu64).to_u8()
+    buf[off + 4] = ((v >> 24) & 0xFFu64).to_u8()
+    buf[off + 5] = ((v >> 16) & 0xFFu64).to_u8()
+    buf[off + 6] = ((v >> 8) & 0xFFu64).to_u8()
+    buf[off + 7] = (v & 0xFFu64).to_u8()
+}
+
+test "audit_h1_empty_pad_phantom_balance_and_inflated_leaf_count" {
+    let asset_id: u32 = 42u32
+    let leaves: [LiabilityLeaf; 3] = [
+        make_leaf(asset_id, 0, 100),
+        make_leaf(asset_id, 1, 200),
+        make_leaf(asset_id, 2, 300),
+    ]
+    let tree: MerkleSumTree = MerkleSumTree.build(asset_id, leaves)?
+    let p2: InclusionProof = tree.prove(2)?
+    assert verify_inclusion_proof(p2, tree.root_hash, tree.total_liabilities)
+
+    // 1A. Phantom balance in empty-pad slot: even if a malicious custodian recomputes a matching
+    // root hash with non-zero sibling_sum at the empty-pad position (idx=2, level_width=3),
+    // verify_inclusion_proof_checked MUST reject with Error.ProofSumMismatch!
+    let l2_hash: Hash32 = hash_leaf(asset_id, p2.account_hash, p2.salt, p2.balance)
+    let pad0: Hash32 = hash_empty_pad(asset_id, 0u32)
+    let phantom_sum: blood_u256.U256 = blood_u256.U256.from_u64(500)
+    let forged_p1_sum: blood_u256.U256 = blood_u256.U256.from_u64(800)
+    let forged_p1_hash: Hash32 = hash_internal(asset_id, l2_hash, p2.balance, pad0, phantom_sum)
+    let left_sub: ProofStep = p2.steps[1]
+    let forged_total: blood_u256.U256 = blood_u256.checked_add(left_sub.sibling_sum, forged_p1_sum)?
+    let forged_root: Hash32 = hash_internal(
+        asset_id,
+        left_sub.sibling_hash,
+        left_sub.sibling_sum,
+        forged_p1_hash,
+        forged_p1_sum,
+    )
+    let phantom_steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(2)
+    phantom_steps.push(ProofStep {
+        sibling_hash: pad0,
+        sibling_sum: phantom_sum,
+        is_left_sibling: false,
+    })
+    phantom_steps.push(left_sub.clone())
+    let phantom_proof: InclusionProof = InclusionProof {
+        steps: move phantom_steps,
+        claimed_root_hash: forged_root,
+        claimed_total_liabilities: forged_total,
+        ..p2
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(phantom_proof, forged_root, forged_total),
+        Error.ProofSumMismatch,
+    )
+
+    // 1B. Non-pad sibling hash with zero sum in the odd empty-pad slot MUST fail InvalidCommitment
+    let fake_sib_hash: Hash32 = hash_leaf(asset_id, HASH32_ZERO, HASH32_ZERO, blood_u256.ZERO)
+    let forged_p1_hash2: Hash32 = hash_internal(
+        asset_id,
+        l2_hash,
+        p2.balance,
+        fake_sib_hash,
+        blood_u256.ZERO,
+    )
+    let forged_root2: Hash32 = hash_internal(
+        asset_id,
+        left_sub.sibling_hash,
+        left_sub.sibling_sum,
+        forged_p1_hash2,
+        p2.balance,
+    )
+    let bad_pad_steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(2)
+    bad_pad_steps.push(ProofStep {
+        sibling_hash: fake_sib_hash,
+        sibling_sum: blood_u256.ZERO,
+        is_left_sibling: false,
+    })
+    bad_pad_steps.push(left_sub)
+    let bad_pad_proof: InclusionProof = InclusionProof {
+        steps: move bad_pad_steps,
+        claimed_root_hash: forged_root2,
+        claimed_total_liabilities: tree.total_liabilities,
+        ..p2
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(bad_pad_proof, forged_root2, tree.total_liabilities),
+        Error.InvalidCommitment,
+    )
+
+    // 1C. Inflated leaf_count (3 -> 4) on valid 3-leaf proof MUST fail InvalidCommitment
+    let inflated_proof: InclusionProof = InclusionProof {
+        leaf_count: 4,
+        steps: p2.steps.clone(),
+        ..p2
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(inflated_proof, tree.root_hash, tree.total_liabilities),
+        Error.InvalidCommitment,
+    )
+
+    // 1D. Identical-sibling direction-bit malleability MUST still fail via path_bits_valid
+    let dup_leaf: LiabilityLeaf = make_leaf(asset_id, 99, 500)
+    let sym_tree: MerkleSumTree = MerkleSumTree.build(asset_id, [dup_leaf.clone(), dup_leaf])?
+    let sym_p0: InclusionProof = sym_tree.prove(0)?
+    let flipped_steps: Vec<ProofStep> = Vec.with_capacity<ProofStep>(1)
+    flipped_steps.push(ProofStep {
+        sibling_hash: sym_p0.steps[0].sibling_hash,
+        sibling_sum: sym_p0.steps[0].sibling_sum,
+        is_left_sibling: true,
+    })
+    let sym_tampered: InclusionProof = InclusionProof {
+        steps: move flipped_steps,
+        ..sym_p0
+    }
+    assert_unit_err(
+        try verify_inclusion_proof_checked(
+            sym_tampered,
+            sym_tree.root_hash,
+            sym_tree.total_liabilities,
+        ),
+        Error.ProofHashMismatch,
+    )
+}
+
+test "audit_h2_l3_m2_ledger_bridge_hardening" {
+    let ledger_id: u32 = 840u32
+    let asset_id: u32 = 0x1234_5678u32
+    let seed: Hash32 = make_salt(555)
+
+    let acct_a: blood_ledger.Account = blood_ledger.Account {
+        id: blood_ledger.U128.from_u64(10),
+        ledger: ledger_id,
+        code: 200u16,
+        flags: blood_ledger.AccountFlags.from_bits(
+            blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS,
+        ),
+        debits_pending: blood_ledger.U128_ZERO,
+        debits_posted: blood_ledger.U128.from_u64(50),
+        credits_pending: blood_ledger.U128_ZERO,
+        credits_posted: blood_ledger.U128.from_u64(550),
+        timestamp: 1,
+    }
+    let acct_b: blood_ledger.Account = blood_ledger.Account {
+        id: blood_ledger.U128.from_u64(20),
+        ledger: ledger_id,
+        code: 200u16,
+        flags: blood_ledger.AccountFlags.from_bits(
+            blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS,
+        ),
+        debits_pending: blood_ledger.U128_ZERO,
+        debits_posted: blood_ledger.U128_ZERO,
+        credits_pending: blood_ledger.U128_ZERO,
+        credits_posted: blood_ledger.U128.from_u64(1_000),
+        timestamp: 2,
+    }
+    let acct_fee: blood_ledger.Account = blood_ledger.Account {
+        id: blood_ledger.U128.from_u64(30),
+        ledger: ledger_id,
+        code: 300u16,
+        flags: blood_ledger.AccountFlags.none(),
+        debits_pending: blood_ledger.U128_ZERO,
+        debits_posted: blood_ledger.U128_ZERO,
+        credits_pending: blood_ledger.U128_ZERO,
+        credits_posted: blood_ledger.U128.from_u64(75),
+        timestamp: 3,
+    }
+    let acct_omnibus: blood_ledger.Account = blood_ledger.Account {
+        id: blood_ledger.U128.from_u64(1),
+        ledger: ledger_id,
+        code: 100u16,
+        flags: blood_ledger.AccountFlags.from_bits(
+            blood_ledger.ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS,
+        ),
+        debits_pending: blood_ledger.U128_ZERO,
+        debits_posted: blood_ledger.U128.from_u64(1_575),
+        credits_pending: blood_ledger.U128_ZERO,
+        credits_posted: blood_ledger.U128_ZERO,
+        timestamp: 4,
+    }
+
+    // Asset ID 0 rejected BEFORE checking pending balances or building tree
+    let acct_cp_early: blood_ledger.Account = blood_ledger.Account {
+        credits_pending: blood_ledger.U128.from_u64(1),
+        ..acct_a
+    }
+    assert_err(
+        try build_tree_from_ledger_accounts(0u32, ledger_id, [acct_cp_early], seed),
+        Error.InvalidAssetId,
+    )
+
+    // L-3: Caller slice ordering MUST NOT affect root_hash or total_liabilities
+    let t_asc: MerkleSumTree = build_tree_from_ledger_accounts(
+        asset_id,
+        ledger_id,
+        [acct_omnibus, acct_a, acct_b],
+        seed,
+    )?
+    let t_rev: MerkleSumTree = build_tree_from_ledger_accounts(
+        asset_id,
+        ledger_id,
+        [acct_b, acct_omnibus, acct_a],
+        seed,
+    )?
+    assert t_asc.leaf_count == 2
+    assert t_rev.leaf_count == 2
+    assert t_asc.total_liabilities == blood_u256.U256.from_u64(1_500)
+    assert Hash32.ct_eq(t_asc.root_hash, t_rev.root_hash)
+
+    // H-2: Depositor code filter excludes non-depositor code (300) cleanly
+    let t_code: MerkleSumTree = build_tree_from_ledger_accounts_code(
+        asset_id,
+        ledger_id,
+        [acct_omnibus, acct_a, acct_b, acct_fee],
+        seed,
+        200u16,
+    )?
+    assert t_code.leaf_count == 2
+    assert Hash32.ct_eq(t_code.root_hash, t_asc.root_hash)
+
+    // Also exercise live build_tree_from_ledger_code
+    let live: blood_ledger.Ledger = blood_ledger.Ledger.new()
+    live.create_account(blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(1),
+        ledger_id,
+        100u16,
+        blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_CREDITS_MUST_NOT_EXCEED_DEBITS),
+        1,
+    ))?
+    live.create_account(blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(10),
+        ledger_id,
+        200u16,
+        blood_ledger.AccountFlags.from_bits(blood_ledger.ACCOUNT_FLAG_DEBITS_MUST_NOT_EXCEED_CREDITS),
+        2,
+    ))?
+    live.create_account(blood_ledger.Account.new(
+        blood_ledger.U128.from_u64(30),
+        ledger_id,
+        300u16,
+        blood_ledger.AccountFlags.none(),
+        3,
+    ))?
+    live.post_transfer(blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(10),
+        blood_ledger.U128.from_u64(500),
+        ledger_id,
+        1u16,
+        4,
+    ))?
+    live.post_transfer(blood_ledger.Transfer.new(
+        blood_ledger.U128.from_u64(2),
+        blood_ledger.U128.from_u64(1),
+        blood_ledger.U128.from_u64(30),
+        blood_ledger.U128.from_u64(75),
+        ledger_id,
+        1u16,
+        5,
+    ))?
+    let t_live_code: MerkleSumTree = build_tree_from_ledger_code(
+        asset_id,
+        ledger_id,
+        live,
+        seed,
+        200u16,
+    )?
+    assert t_live_code.leaf_count == 1
+    assert t_live_code.total_liabilities == blood_u256.U256.from_u64(500)
+
+    // H-2: Pending credits OR pending debits MUST fail PendingBalancesPresent
+    let acct_cp: blood_ledger.Account = blood_ledger.Account {
+        credits_pending: blood_ledger.U128.from_u64(1),
+        ..acct_a
+    }
+    assert_err(
+        try build_tree_from_ledger_accounts(asset_id, ledger_id, [acct_cp], seed),
+        Error.PendingBalancesPresent,
+    )
+    let acct_dp: blood_ledger.Account = blood_ledger.Account {
+        debits_pending: blood_ledger.U128.from_u64(1),
+        ..acct_a
+    }
+    assert_err(
+        try build_tree_from_ledger_accounts(asset_id, ledger_id, [acct_dp], seed),
+        Error.PendingBalancesPresent,
+    )
+
+    // H-2: Overdrawn non-omnibus depositor account MUST fail InvalidCommitment (never silently dropped!)
+    let acct_overdrawn: blood_ledger.Account = blood_ledger.Account {
+        flags: blood_ledger.AccountFlags.none(),
+        debits_posted: blood_ledger.U128.from_u64(600),
+        credits_posted: blood_ledger.U128.from_u64(500),
+        ..acct_a
+    }
+    assert_err(
+        try build_tree_from_ledger_accounts(asset_id, ledger_id, [acct_overdrawn], seed),
+        Error.InvalidCommitment,
+    )
+
+    // M-2: Dedicated DOMAIN_LEDGER_ACCOUNT (0x07) never collides with string DOMAIN_ACCOUNT (0x02)
+    let ascii_id: blood_ledger.U128 = blood_ledger.U128.from_parts(
+        0x4142_4344_4546_4748u64,
+        0x494A_4B4C_4D4E_4F50u64,
+    )
+    assert !Hash32.ct_eq(
+        hash_ledger_account_id(1u32, ascii_id),
+        hash_account_id(1u32, "ABCDEFGHIJKLMNOP"),
+    )
+
+    // M-2: derive_ledger_salt binds asset_id AND ledger_id AND account_id
+    let s1: Hash32 = derive_ledger_salt(1u32, 840u32, seed, ascii_id)
+    let s2: Hash32 = derive_ledger_salt(2u32, 840u32, seed, ascii_id)
+    let s3: Hash32 = derive_ledger_salt(1u32, 978u32, seed, ascii_id)
+    assert !Hash32.ct_eq(s1, s2)
+    assert !Hash32.ct_eq(s1, s3)
+}
+
+test "audit_m1_batch_verification_and_certificate_binding" {
+    let leaves: [LiabilityLeaf; 2] = [
+        make_leaf(1u32, 0, 400),
+        make_leaf(1u32, 1, 600),
+    ]
+    let tree: MerkleSumTree = MerkleSumTree.build(1u32, leaves)?
+    let cert: SolvencyCertificate = issue_certificate(1, tree, blood_u256.U256.from_u64(1_200))?
+    let p0: InclusionProof = tree.prove(0)?
+    let p1: InclusionProof = tree.prove(1)?
+
+    // Full batch (proofs.len() == leaf_count) succeeds and equals exact total liabilities
+    let full_batch: Vec<InclusionProof> = Vec.with_capacity<InclusionProof>(2)
+    full_batch.push(p0)
+    full_batch.push(p1)
+    let batch_sum: blood_u256.U256 = verify_batch_against_certificate_checked(full_batch, cert)?
+    assert batch_sum == tree.total_liabilities
+
+    // Empty batch rejected in both batch entrypoints
+    let empty_batch: Vec<InclusionProof> = Vec.new<InclusionProof>()
+    assert_err(
+        try verify_batch_inclusion_proofs(empty_batch, tree.root_hash, tree.total_liabilities),
+        Error.EmptyTree,
+    )
+    let empty_batch2: Vec<InclusionProof> = Vec.new<InclusionProof>()
+    assert_err(
+        try verify_batch_against_certificate_checked(empty_batch2, cert),
+        Error.EmptyTree,
+    )
+
+    // first_leaf_count == 0 -> EmptyTree
+    let p_lc0: InclusionProof = InclusionProof {
+        leaf_count: 0,
+        steps: tree.prove(0)?.steps,
+        ..tree.prove(0)?
+    }
+    assert_err(
+        try verify_batch_inclusion_proofs([p_lc0], tree.root_hash, tree.total_liabilities),
+        Error.EmptyTree,
+    )
+
+    // proofs.len() > first_leaf_count (3 proofs for 2-leaf tree) -> InvalidCommitment
+    let too_many_for_tree: Vec<InclusionProof> = Vec.with_capacity<InclusionProof>(3)
+    too_many_for_tree.push(tree.prove(0)?)
+    too_many_for_tree.push(tree.prove(1)?)
+    too_many_for_tree.push(tree.prove(0)?)
+    assert_err(
+        try verify_batch_inclusion_proofs(
+            too_many_for_tree,
+            tree.root_hash,
+            tree.total_liabilities,
+        ),
+        Error.InvalidCommitment,
+    )
+
+    // Mismatched asset_id inside batch -> InvalidAssetId
+    let p_other_asset: InclusionProof = InclusionProof {
+        asset_id: 2u32,
+        steps: tree.prove(1)?.steps,
+        ..tree.prove(1)?
+    }
+    assert_err(
+        try verify_batch_inclusion_proofs(
+            [tree.prove(0)?, p_other_asset],
+            tree.root_hash,
+            tree.total_liabilities,
+        ),
+        Error.InvalidAssetId,
+    )
+
+    // Mismatched leaf_count inside batch -> InvalidCommitment
+    let p_other_lc: InclusionProof = InclusionProof {
+        leaf_count: 4,
+        steps: tree.prove(1)?.steps,
+        ..tree.prove(1)?
+    }
+    assert_err(
+        try verify_batch_inclusion_proofs(
+            [tree.prove(0)?, p_other_lc],
+            tree.root_hash,
+            tree.total_liabilities,
+        ),
+        Error.InvalidCommitment,
+    )
+
+    // verify_batch_against_certificate_checked rejects mismatched cert asset_id and leaf_count
+    let tree_a2: MerkleSumTree = MerkleSumTree.build(
+        2u32,
+        [make_leaf(2u32, 0, 400), make_leaf(2u32, 1, 600)],
+    )?
+    let cert_a2: SolvencyCertificate = issue_certificate(
+        1,
+        tree_a2,
+        blood_u256.U256.from_u64(1_200),
+    )?
+    assert_err(
+        try verify_batch_against_certificate_checked([tree.prove(0)?], cert_a2),
+        Error.InvalidAssetId,
+    )
+    let tree_3: MerkleSumTree = MerkleSumTree.build(
+        1u32,
+        [make_leaf(1u32, 0, 400), make_leaf(1u32, 1, 300), make_leaf(1u32, 2, 300)],
+    )?
+    let cert_3: SolvencyCertificate = issue_certificate(
+        1,
+        tree_3,
+        blood_u256.U256.from_u64(1_200),
+    )?
+    assert_err(
+        try verify_batch_against_certificate_checked([tree.prove(0)?], cert_3),
+        Error.InvalidCommitment,
+    )
+}
+
+test "audit_m3_wire_bounds_and_l1_depth_overflow" {
+    // L-1: expected_tree_depth exact values & zero overflow at std.u64.MAX
+    assert expected_tree_depth(0) == 0
+    assert expected_tree_depth(1) == 0
+    assert expected_tree_depth(2) == 1
+    assert expected_tree_depth(3) == 2
+    assert expected_tree_depth(4) == 2
+    assert expected_tree_depth(5) == 3
+    assert expected_tree_depth(MAX_LEAVES) == MAX_TREE_DEPTH
+    assert expected_tree_depth(std.u64.MAX) == 64
+
+    // encode_proof depth boundary: MAX_TREE_DEPTH (16) passes; MAX_TREE_DEPTH + 1 (17) fails
+    let steps16: Vec<ProofStep> = Vec.with_capacity<ProofStep>(MAX_TREE_DEPTH)
+    for _ in 0..MAX_TREE_DEPTH {
+        steps16.push(ProofStep {
+            sibling_hash: HASH32_ZERO,
+            sibling_sum: blood_u256.ZERO,
+            is_left_sibling: false,
+        })
+    }
+    let max_proof: InclusionProof = InclusionProof {
+        asset_id: 1u32,
+        leaf_index: 0,
+        leaf_count: MAX_LEAVES,
+        account_hash: HASH32_ZERO,
+        salt: HASH32_ZERO,
+        balance: blood_u256.ONE,
+        steps: move steps16,
+        claimed_root_hash: HASH32_ZERO,
+        claimed_total_liabilities: blood_u256.ONE,
+    }
+    let max_wire: Vec<u8> = encode_proof(max_proof)?
+    let max_dec: InclusionProof = decode_proof(max_wire)?
+    assert max_dec.leaf_count == MAX_LEAVES
+    assert max_dec.steps.len() == MAX_TREE_DEPTH
+
+    let steps17: Vec<ProofStep> = Vec.with_capacity<ProofStep>(MAX_TREE_DEPTH + 1)
+    for _ in 0..(MAX_TREE_DEPTH + 1) {
+        steps17.push(ProofStep {
+            sibling_hash: HASH32_ZERO,
+            sibling_sum: blood_u256.ZERO,
+            is_left_sibling: false,
+        })
+    }
+    let deep_proof: InclusionProof = InclusionProof {
+        steps: move steps17,
+        ..max_dec
+    }
+    assert_err(try encode_proof(deep_proof), Error.InvalidProofDepth)
+
+    // decode_proof short buffer (< PROOF_WIRE_HEADER_LEN) with valid magic fails cleanly
+    assert_err(try decode_proof([0x42u8, 0x53u8, 0x50u8, 0x01u8]), Error.InvalidWireFormat)
+
+    // M-3: decode_proof header semantic bounds
+    let tree: MerkleSumTree = MerkleSumTree.build(
+        1u32,
+        [make_leaf(1u32, 0, 100), make_leaf(1u32, 1, 200)],
+    )?
+    let p_wire: Vec<u8> = encode_proof(tree.prove(0)?)?
+
+    // asset_id == 0
+    let w_a0: Vec<u8> = p_wire.clone()
+    put_u32_be(mut w_a0, 4, 0u32)
+    assert_err(try decode_proof(w_a0), Error.InvalidWireFormat)
+
+    // leaf_count == 0
+    let w_lc0: Vec<u8> = p_wire.clone()
+    put_u64_be(mut w_lc0, 16, 0)
+    assert_err(try decode_proof(w_lc0), Error.InvalidWireFormat)
+
+    // leaf_count > MAX_LEAVES
+    let w_lcbig: Vec<u8> = p_wire.clone()
+    put_u64_be(mut w_lcbig, 16, MAX_LEAVES + 1)
+    assert_err(try decode_proof(w_lcbig), Error.InvalidWireFormat)
+
+    // leaf_index == leaf_count (2 == 2)
+    let w_idx: Vec<u8> = p_wire.clone()
+    put_u64_be(mut w_idx, 8, 2)
+    assert_err(try decode_proof(w_idx), Error.InvalidWireFormat)
+
+    // step_count (1) != expected_tree_depth(leaf_count = 5 -> 3)
+    let w_depth: Vec<u8> = p_wire.clone()
+    put_u64_be(mut w_depth, 16, 5)
+    assert_err(try decode_proof(w_depth), Error.InvalidWireFormat)
+
+    // M-3: decode_certificate header semantic bounds
+    let cert: SolvencyCertificate = issue_certificate(
+        0x0102_0304_0506_0708u64,
+        tree,
+        blood_u256.U256.from_u64(300),
+    )?
+    let c_wire: [u8; 192] = encode_certificate(cert)
+
+    let c_a0: Vec<u8> = Vec.with_capacity<u8>(192)
+    for i in 0..192 {
+        c_a0.push(c_wire[i])
+    }
+    put_u32_be(mut c_a0, 12, 0u32)
+    assert_err(try decode_certificate(c_a0), Error.InvalidWireFormat)
+
+    let c_lc0: Vec<u8> = Vec.with_capacity<u8>(192)
+    for i in 0..192 {
+        c_lc0.push(c_wire[i])
+    }
+    put_u64_be(mut c_lc0, 16, 0)
+    assert_err(try decode_certificate(c_lc0), Error.InvalidWireFormat)
+
+    let c_lcbig: Vec<u8> = Vec.with_capacity<u8>(192)
+    for i in 0..192 {
+        c_lcbig.push(c_wire[i])
+    }
+    put_u64_be(mut c_lcbig, 16, MAX_LEAVES + 1)
+    assert_err(try decode_certificate(c_lcbig), Error.InvalidWireFormat)
+
+    // Boundary leaf_count == MAX_LEAVES accepted by decode_certificate
+    let c_lcmax: Vec<u8> = Vec.with_capacity<u8>(192)
+    for i in 0..192 {
+        c_lcmax.push(c_wire[i])
+    }
+    put_u64_be(mut c_lcmax, 16, MAX_LEAVES)
+    let c_lcmax_dec: SolvencyCertificate = decode_certificate(c_lcmax)?
+    assert c_lcmax_dec.leaf_count == MAX_LEAVES
+}
+
+test "big_endian_high_bytes_and_all_guard_boundaries" {
+    // 1. Differential high-byte checks (byte 1 = >>16 for u32, >>48 for u64) across every serializer
+    let a1: u32 = 0x1211_5678u32
+    let a2: u32 = 0x1222_5678u32
+    let s1: u64 = 0x0111_0304_0506_0708u64
+    let s2: u64 = 0x0122_0304_0506_0708u64
+    let salt: Hash32 = make_salt(42)
+
+    assert !Hash32.ct_eq(
+        compute_cert_digest(s1, a1, 2, salt, blood_u256.ONE, blood_u256.ONE),
+        compute_cert_digest(s1, a2, 2, salt, blood_u256.ONE, blood_u256.ONE),
+    )
+    assert !Hash32.ct_eq(
+        compute_cert_digest(s1, a1, 2, salt, blood_u256.ONE, blood_u256.ONE),
+        compute_cert_digest(s2, a1, 2, salt, blood_u256.ONE, blood_u256.ONE),
+    )
+    assert !Hash32.ct_eq(
+        hash_leaf(a1, salt, salt, blood_u256.ONE),
+        hash_leaf(a2, salt, salt, blood_u256.ONE),
+    )
+    assert !Hash32.ct_eq(
+        hash_internal(a1, salt, blood_u256.ONE, salt, blood_u256.ONE),
+        hash_internal(a2, salt, blood_u256.ONE, salt, blood_u256.ONE),
+    )
+    assert !Hash32.ct_eq(hash_empty_pad(a1, 0u32), hash_empty_pad(a2, 0u32))
+    assert !Hash32.ct_eq(derive_split_salt(a1, salt, s1), derive_split_salt(a2, salt, s1))
+    assert !Hash32.ct_eq(derive_split_salt(a1, salt, s1), derive_split_salt(a1, salt, s2))
+
+    let lid1: blood_ledger.U128 = blood_ledger.U128.from_parts(s1, 1)
+    let lid2: blood_ledger.U128 = blood_ledger.U128.from_parts(s2, 1)
+    assert !Hash32.ct_eq(hash_ledger_account_id(a1, lid1), hash_ledger_account_id(a2, lid1))
+    assert !Hash32.ct_eq(hash_ledger_account_id(a1, lid1), hash_ledger_account_id(a1, lid2))
+    assert !Hash32.ct_eq(
+        derive_ledger_salt(a1, 840u32, salt, lid1),
+        derive_ledger_salt(a2, 840u32, salt, lid1),
+    )
+    assert !Hash32.ct_eq(
+        derive_ledger_salt(a1, 840u32, salt, lid1),
+        derive_ledger_salt(a1, 840u32, salt, lid2),
+    )
+
+    // Certificate wire roundtrip with non-zero byte-1 in snapshot_id and asset_id
+    let tree_hi: MerkleSumTree = MerkleSumTree.build(a1, [make_leaf(a1, 0, 100)])?
+    let cert_hi: SolvencyCertificate = issue_certificate(
+        s1,
+        tree_hi,
+        blood_u256.U256.from_u64(100),
+    )?
+    let cert_hi_wire: [u8; 192] = encode_certificate(cert_hi)
+    assert cert_hi_wire[5] == 0x11u8
+    assert cert_hi_wire[13] == 0x11u8
+    let cert_hi_dec: SolvencyCertificate = decode_certificate(cert_hi_wire)?
+    assert cert_hi_dec.snapshot_id == s1
+    assert cert_hi_dec.asset_id == a1
+
+    // 2. Hash32.from_hex uppercase 'A'..'F', '0X' prefix, and edge rejection
+    let upper_hex: str = "0XABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    let h_upper: Hash32 = Hash32.from_hex(upper_hex)?
+    assert h_upper.bytes[0] == 0xABu8
+    assert h_upper.bytes[2] == 0xEFu8
+    let h_zero: Hash32 = Hash32.from_hex(HASH32_ZERO.to_hex())?
+    assert Hash32.ct_eq(h_zero, HASH32_ZERO)
+    assert_err(
+        try Hash32.from_hex("1x0000000000000000000000000000000000000000000000000000000000000000"),
+        Error.InvalidWireFormat,
+    )
+    assert_err(
+        try Hash32.from_hex("0x00000000000000000000000000000000000000000000000000000000000000"),
+        Error.InvalidWireFormat,
+    )
+    // 66 valid hex chars without 0x prefix MUST fail InvalidWireFormat (too long)
+    assert_err(
+        try Hash32.from_hex("000000000000000000000000000000000000000000000000000000000000000000"),
+        Error.InvalidWireFormat,
+    )
+
+    // 3. split_liability guards
+    assert_err(try split_liability(0u32, "a", salt, blood_u256.ONE, 2), Error.InvalidAssetId)
+    assert_err(try split_liability(1u32, "a", salt, blood_u256.ONE, 0), Error.InvalidCommitment)
+    assert_err(
+        try split_liability(1u32, "a", salt, blood_u256.ONE, MAX_LEAVES + 1),
+        Error.InvalidCommitment,
+    )
+
+    // 4. issue_certificate, verify_certificate_checked, and verify_depositor guards
+    let tree_ok: MerkleSumTree = MerkleSumTree.build(1u32, [make_leaf(1u32, 0, 100)])?
+    assert_err(
+        try issue_certificate(
+            1,
+            MerkleSumTree { asset_id: 0u32, ..tree_ok },
+            blood_u256.U256.from_u64(100),
+        ),
+        Error.InvalidAssetId,
+    )
+    let tree_ok2: MerkleSumTree = MerkleSumTree.build(1u32, [make_leaf(1u32, 0, 100)])?
+    assert_err(
+        try issue_certificate(
+            1,
+            MerkleSumTree { leaf_count: 0, ..tree_ok2 },
+            blood_u256.U256.from_u64(100),
+        ),
+        Error.EmptyTree,
+    )
+    let tree_ok3: MerkleSumTree = MerkleSumTree.build(1u32, [make_leaf(1u32, 0, 100)])?
+    assert_err(
+        try issue_certificate(
+            1,
+            MerkleSumTree { leaf_count: MAX_LEAVES + 1, ..tree_ok3 },
+            blood_u256.U256.from_u64(100),
+        ),
+        Error.TooManyLeaves,
+    )
+    let tree_ok4: MerkleSumTree = MerkleSumTree.build(1u32, [make_leaf(1u32, 0, 100)])?
+    let cert_max_lc: SolvencyCertificate = issue_certificate(
+        1,
+        MerkleSumTree { leaf_count: MAX_LEAVES, ..tree_ok4 },
+        blood_u256.U256.from_u64(100),
+    )?
+    assert verify_certificate(cert_max_lc)
+
+    assert_unit_err(
+        try verify_certificate_checked(SolvencyCertificate { asset_id: 0u32, ..cert_max_lc }),
+        Error.InvalidAssetId,
+    )
+    assert_unit_err(
+        try verify_certificate_checked(SolvencyCertificate { leaf_count: 0, ..cert_max_lc }),
+        Error.EmptyTree,
+    )
+    assert_unit_err(
+        try verify_certificate_checked(
+            SolvencyCertificate { leaf_count: MAX_LEAVES + 1, ..cert_max_lc },
+        ),
+        Error.TooManyLeaves,
+    )
+
+    // verify_depositor_against_certificate_checked rejects proof.leaf_count != cert.leaf_count
+    let tree_p: MerkleSumTree = MerkleSumTree.build(1u32, [make_leaf(1u32, 0, 100)])?
+    let p_single: InclusionProof = tree_p.prove(0)?
+    assert_unit_err(
+        try verify_depositor_against_certificate_checked(p_single, cert_max_lc),
+        Error.InvalidCommitment,
+    )
+
+    // 5. verify_inclusion_proof_checked guards & exact boundary checks
+    let p_base: InclusionProof = tree_p.prove(0)?
+    assert_unit_err(
+        try verify_inclusion_proof_checked(
+            InclusionProof { asset_id: 0u32, steps: Vec.new<ProofStep>(), ..p_base },
+            tree_p.root_hash,
+            tree_p.total_liabilities,
+        ),
+        Error.InvalidAssetId,
+    )
+    assert_unit_err(
+        try verify_inclusion_proof_checked(
+            InclusionProof { leaf_count: 0, steps: Vec.new<ProofStep>(), ..p_base },
+            tree_p.root_hash,
+            tree_p.total_liabilities,
+        ),
+        Error.EmptyTree,
+    )
+    assert_unit_err(
+        try verify_inclusion_proof_checked(
+            InclusionProof { leaf_count: MAX_LEAVES + 1, steps: Vec.new<ProofStep>(), ..p_base },
+            tree_p.root_hash,
+            tree_p.total_liabilities,
+        ),
+        Error.TooManyLeaves,
+    )
+    // Exact leaf_count == MAX_LEAVES with 0 steps MUST reach InvalidProofDepth (not TooManyLeaves)
+    assert_unit_err(
+        try verify_inclusion_proof_checked(
+            InclusionProof { leaf_count: MAX_LEAVES, steps: Vec.new<ProofStep>(), ..p_base },
+            tree_p.root_hash,
+            tree_p.total_liabilities,
+        ),
+        Error.InvalidProofDepth,
+    )
+    // Exact leaf_index == leaf_count (1 == 1) -> InvalidCommitment
+    assert_unit_err(
+        try verify_inclusion_proof_checked(
+            InclusionProof { leaf_index: 1, leaf_count: 1, steps: Vec.new<ProofStep>(), ..p_base },
+            tree_p.root_hash,
+            tree_p.total_liabilities,
+        ),
+        Error.InvalidCommitment,
+    )
+
+    // 6. compute_reserve_ratio_bps single-limb saturation boundary (q.w1 == 1)
+    let two_pow_64: blood_u256.U256 = blood_u256.U256.from_u128(1, 0)
+    assert compute_reserve_ratio_bps(two_pow_64, blood_u256.U256.from_u64(10_000)) == std.u64.MAX
+}
