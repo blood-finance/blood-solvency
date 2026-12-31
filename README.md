@@ -32,6 +32,27 @@
 
 ## Quickstart
 
+### Use in your Blood project
+
+Add the `caps: []` `blood_solvency` library to your `package.blood`:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_solvency"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-solvency"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_solvency
+```
+
 ### 1. Run the live `blood-ledger` solvency & fraud-catching demo
 
 ```sh
@@ -107,7 +128,7 @@ blood bench --samples 10 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
